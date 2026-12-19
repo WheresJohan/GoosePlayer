@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-yt-update"
+description = "Enables the yt_update command without any pre-configured scope."
+commands.allow = ["yt_update"]
+
+[[permission]]
+identifier = "deny-yt-update"
+description = "Denies the yt_update command without any pre-configured scope."
+commands.deny = ["yt_update"]

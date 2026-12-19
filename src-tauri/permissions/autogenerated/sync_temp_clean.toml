@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sync-temp-clean"
+description = "Enables the sync_temp_clean command without any pre-configured scope."
+commands.allow = ["sync_temp_clean"]
+
+[[permission]]
+identifier = "deny-sync-temp-clean"
+description = "Denies the sync_temp_clean command without any pre-configured scope."
+commands.deny = ["sync_temp_clean"]

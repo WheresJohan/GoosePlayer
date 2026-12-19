@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-poster"
+description = "Enables the library_poster command without any pre-configured scope."
+commands.allow = ["library_poster"]
+
+[[permission]]
+identifier = "deny-library-poster"
+description = "Denies the library_poster command without any pre-configured scope."
+commands.deny = ["library_poster"]

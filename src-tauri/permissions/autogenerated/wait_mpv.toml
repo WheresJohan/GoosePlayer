@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-wait-mpv"
+description = "Enables the wait_mpv command without any pre-configured scope."
+commands.allow = ["wait_mpv"]
+
+[[permission]]
+identifier = "deny-wait-mpv"
+description = "Denies the wait_mpv command without any pre-configured scope."
+commands.deny = ["wait_mpv"]

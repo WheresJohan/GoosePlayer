@@ -1,0 +1,38 @@
+{
+  "name": "gooseplayer",
+  "private": true,
+  "version": "0.8.0",
+  "type": "module",
+  "description": "GoosePlayer - a clean daily media player for Windows",
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "preview": "vite preview",
+    "check": "svelte-check --config ./svelte.config.js --tsconfig ./tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:ui": "vitest run src/components",
+    "tauri": "tauri"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": "^22.22.2 || ^24.15.0 || >=26.0.0"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-dialog": "^2.6.0",
+    "tauri-plugin-libmpv-api": "0.3.2"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.1.2",
+    "@tauri-apps/cli": "^2.13.0",
+    "@testing-library/svelte": "^5.4.2",
+    "@types/node": "^24.10.1",
+    "jsdom": "^31.0.1",
+    "svelte": "^5.60.2",
+    "svelte-check": "^4.6.0",
+    "typescript": "~6.0.3",
+    "vite": "^8.4.1",
+    "vitest": "^5.1.2"
+  }
+}

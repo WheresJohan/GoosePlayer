@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-queue-save"
+description = "Enables the queue_save command without any pre-configured scope."
+commands.allow = ["queue_save"]
+
+[[permission]]
+identifier = "deny-queue-save"
+description = "Denies the queue_save command without any pre-configured scope."
+commands.deny = ["queue_save"]

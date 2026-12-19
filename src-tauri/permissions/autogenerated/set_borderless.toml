@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-borderless"
+description = "Enables the set_borderless command without any pre-configured scope."
+commands.allow = ["set_borderless"]
+
+[[permission]]
+identifier = "deny-set-borderless"
+description = "Denies the set_borderless command without any pre-configured scope."
+commands.deny = ["set_borderless"]

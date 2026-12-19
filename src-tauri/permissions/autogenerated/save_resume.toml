@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-save-resume"
+description = "Enables the save_resume command without any pre-configured scope."
+commands.allow = ["save_resume"]
+
+[[permission]]
+identifier = "deny-save-resume"
+description = "Denies the save_resume command without any pre-configured scope."
+commands.deny = ["save_resume"]

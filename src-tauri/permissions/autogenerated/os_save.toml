@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-os-save"
+description = "Enables the os_save command without any pre-configured scope."
+commands.allow = ["os_save"]
+
+[[permission]]
+identifier = "deny-os-save"
+description = "Denies the os_save command without any pre-configured scope."
+commands.deny = ["os_save"]

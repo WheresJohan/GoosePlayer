@@ -1,0 +1,4 @@
+# Cargo builds this project into src-tauri\target-p6, from every working folder in
+# the repository. CARGO_TARGET_DIR still wins where it is set.
+[build]
+target-dir = "src-tauri/target-p6"

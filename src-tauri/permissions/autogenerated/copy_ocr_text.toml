@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-copy-ocr-text"
+description = "Enables the copy_ocr_text command without any pre-configured scope."
+commands.allow = ["copy_ocr_text"]
+
+[[permission]]
+identifier = "deny-copy-ocr-text"
+description = "Denies the copy_ocr_text command without any pre-configured scope."
+commands.deny = ["copy_ocr_text"]

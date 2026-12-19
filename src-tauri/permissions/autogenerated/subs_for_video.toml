@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-subs-for-video"
+description = "Enables the subs_for_video command without any pre-configured scope."
+commands.allow = ["subs_for_video"]
+
+[[permission]]
+identifier = "deny-subs-for-video"
+description = "Denies the subs_for_video command without any pre-configured scope."
+commands.deny = ["subs_for_video"]

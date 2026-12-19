@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-plan-open"
+description = "Enables the plan_open command without any pre-configured scope."
+commands.allow = ["plan_open"]
+
+[[permission]]
+identifier = "deny-plan-open"
+description = "Denies the plan_open command without any pre-configured scope."
+commands.deny = ["plan_open"]

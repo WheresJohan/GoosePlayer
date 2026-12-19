@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-history-resume"
+description = "Enables the history_resume command without any pre-configured scope."
+commands.allow = ["history_resume"]
+
+[[permission]]
+identifier = "deny-history-resume"
+description = "Denies the history_resume command without any pre-configured scope."
+commands.deny = ["history_resume"]

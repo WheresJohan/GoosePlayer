@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-browse-recent"
+description = "Enables the browse_recent command without any pre-configured scope."
+commands.allow = ["browse_recent"]
+
+[[permission]]
+identifier = "deny-browse-recent"
+description = "Denies the browse_recent command without any pre-configured scope."
+commands.deny = ["browse_recent"]

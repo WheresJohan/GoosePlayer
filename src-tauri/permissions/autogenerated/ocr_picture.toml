@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ocr-picture"
+description = "Enables the ocr_picture command without any pre-configured scope."
+commands.allow = ["ocr_picture"]
+
+[[permission]]
+identifier = "deny-ocr-picture"
+description = "Denies the ocr_picture command without any pre-configured scope."
+commands.deny = ["ocr_picture"]

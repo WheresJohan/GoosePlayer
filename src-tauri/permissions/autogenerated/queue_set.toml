@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-queue-set"
+description = "Enables the queue_set command without any pre-configured scope."
+commands.allow = ["queue_set"]
+
+[[permission]]
+identifier = "deny-queue-set"
+description = "Denies the queue_set command without any pre-configured scope."
+commands.deny = ["queue_set"]

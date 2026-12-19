@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ocr-last-copy"
+description = "Enables the ocr_last_copy command without any pre-configured scope."
+commands.allow = ["ocr_last_copy"]
+
+[[permission]]
+identifier = "deny-ocr-last-copy"
+description = "Denies the ocr_last_copy command without any pre-configured scope."
+commands.deny = ["ocr_last_copy"]

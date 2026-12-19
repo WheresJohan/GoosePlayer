@@ -1,0 +1,8 @@
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/target-p4/
+src-tauri/target-p5/
+src-tauri/target-p6/
+*.log
+src-tauri/gen/schemas/

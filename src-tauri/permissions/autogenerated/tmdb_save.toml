@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tmdb-save"
+description = "Enables the tmdb_save command without any pre-configured scope."
+commands.allow = ["tmdb_save"]
+
+[[permission]]
+identifier = "deny-tmdb-save"
+description = "Denies the tmdb_save command without any pre-configured scope."
+commands.deny = ["tmdb_save"]

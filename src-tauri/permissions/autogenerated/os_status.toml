@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-os-status"
+description = "Enables the os_status command without any pre-configured scope."
+commands.allow = ["os_status"]
+
+[[permission]]
+identifier = "deny-os-status"
+description = "Denies the os_status command without any pre-configured scope."
+commands.deny = ["os_status"]

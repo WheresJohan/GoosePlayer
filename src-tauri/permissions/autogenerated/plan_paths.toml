@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-plan-paths"
+description = "Enables the plan_paths command without any pre-configured scope."
+commands.allow = ["plan_paths"]
+
+[[permission]]
+identifier = "deny-plan-paths"
+description = "Denies the plan_paths command without any pre-configured scope."
+commands.deny = ["plan_paths"]

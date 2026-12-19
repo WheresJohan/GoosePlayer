@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-timing-reset"
+description = "Enables the timing_reset command without any pre-configured scope."
+commands.allow = ["timing_reset"]
+
+[[permission]]
+identifier = "deny-timing-reset"
+description = "Denies the timing_reset command without any pre-configured scope."
+commands.deny = ["timing_reset"]

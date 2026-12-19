@@ -1,0 +1,69 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "GoosePlayer",
+  "version": "0.8.0",
+  "identifier": "com.goose.gooseplayer",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "GoosePlayer",
+        "width": 1280,
+        "height": 720,
+        "minWidth": 640,
+        "minHeight": 360,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "dragDropEnabled": true,
+        "additionalBrowserArgs": "--disable-background-timer-throttling --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --force-renderer-accessibility"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ipc: http://ipc.localhost; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "createUpdaterArtifacts": true,
+    "resources": {
+      "lib/libmpv-2.dll": "lib/libmpv-2.dll",
+      "lib/libmpv-wrapper.dll": "lib/libmpv-wrapper.dll",
+      "lib/cacert.pem": "lib/cacert.pem",
+      "lib/vcruntime140.dll": "vcruntime140.dll",
+      "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+      "../licenses/APP.txt": "licenses/APP.txt",
+      "../licenses/ENGINE.txt": "licenses/ENGINE.txt",
+      "../licenses/GPL-3.0.txt": "licenses/GPL-3.0.txt",
+      "../licenses/LGPL-2.1.txt": "licenses/LGPL-2.1.txt",
+      "../licenses/LGPL-3.0.txt": "licenses/LGPL-3.0.txt",
+      "../licenses/MPL-2.0.txt": "licenses/MPL-2.0.txt"
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "nsis": {
+        "installerHooks": "installer-hooks.nsh"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/WheresJohan/GoosePlayer/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc2RTc1QkQwNEQzQTkzNzcKUldSM2t6cE4wRnZuZGxrNjYzZEJkN2FkOXJTQWZmNVBiK2pnZ3dZUzJxRmZPMjV5VFZ0STJzckYK",
+      "requireSignedVersion": true
+    }
+  }
+}

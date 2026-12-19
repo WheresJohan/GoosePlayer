@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-timing-undo"
+description = "Enables the timing_undo command without any pre-configured scope."
+commands.allow = ["timing_undo"]
+
+[[permission]]
+identifier = "deny-timing-undo"
+description = "Denies the timing_undo command without any pre-configured scope."
+commands.deny = ["timing_undo"]

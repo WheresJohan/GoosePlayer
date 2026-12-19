@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-youtube-key-probe"
+description = "Enables the youtube_key_probe command without any pre-configured scope."
+commands.allow = ["youtube_key_probe"]
+
+[[permission]]
+identifier = "deny-youtube-key-probe"
+description = "Denies the youtube_key_probe command without any pre-configured scope."
+commands.deny = ["youtube_key_probe"]

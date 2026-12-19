@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-ambient-glow"
+description = "Enables the set_ambient_glow command without any pre-configured scope."
+commands.allow = ["set_ambient_glow"]
+
+[[permission]]
+identifier = "deny-set-ambient-glow"
+description = "Denies the set_ambient_glow command without any pre-configured scope."
+commands.deny = ["set_ambient_glow"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-link-type-status"
+description = "Enables the link_type_status command without any pre-configured scope."
+commands.allow = ["link_type_status"]
+
+[[permission]]
+identifier = "deny-link-type-status"
+description = "Denies the link_type_status command without any pre-configured scope."
+commands.deny = ["link_type_status"]

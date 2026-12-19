@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-fit-window-to-video"
+description = "Enables the fit_window_to_video command without any pre-configured scope."
+commands.allow = ["fit_window_to_video"]
+
+[[permission]]
+identifier = "deny-fit-window-to-video"
+description = "Denies the fit_window_to_video command without any pre-configured scope."
+commands.deny = ["fit_window_to_video"]

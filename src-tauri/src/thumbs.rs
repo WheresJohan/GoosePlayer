@@ -1,0 +1,417 @@
+//! C1 — hover thumbnails.
+//!
+//! A second libmpv instance runs headless (`vo=image`) on its own label, so it
+//! never touches the playback window. One frame is decoded at the requested
+//! time and written as a JPEG by the image video output; that file is copied
+//! into the cache and returned as a data URL for the timeline bubble.
+//!
+//! The plugin's `init` deadlocks on Tauri's async command thread, so — exactly
+//! like the main engine — the instance is created on a dedicated thread that
+//! stays parked for the life of the process.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use tauri::AppHandle;
+use tauri_plugin_libmpv::MpvExt;
+
+use crate::paths;
+
+const LABEL: &str = "thumb";
+const WAIT: Duration = Duration::from_secs(8);
+
+static STARTED: AtomicBool = AtomicBool::new(false);
+static READY: AtomicBool = AtomicBool::new(false);
+static FAILED: AtomicBool = AtomicBool::new(false);
+static SESSION: Mutex<()> = Mutex::new(());
+
+fn out_dir() -> PathBuf {
+    paths::ensure_data_dir().join("thumb-frames")
+}
+
+fn cache_dir() -> PathBuf {
+    paths::ensure_data_dir().join("thumbs")
+}
+
+/// The start options for a given frame folder. Split out so the test can use
+/// a temp folder instead of the owner's real data directory. E2: in a test run
+/// even this engine gets an explicit silent output.
+fn config_for(
+    dir: &std::path::Path,
+    test_run: bool,
+) -> Result<tauri_plugin_libmpv::MpvConfig, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("Could not create the thumbnail folder: {e}"))?;
+    let mut initial = serde_json::json!({
+        "vo": "image",
+        "vo-image-format": "jpg",
+        "vo-image-jpeg-quality": "82",
+        "vo-image-outdir": dir.to_string_lossy(),
+        "audio": "no",
+        "keep-open": "yes",
+        "frames": "1",
+        "hwdec": "no",
+        "ytdl": "no",
+        "sub-auto": "no",
+        "osd-level": "0",
+        "input-default-bindings": "no",
+        "input-vo-keyboard": "no",
+        "force-window": "no",
+        // This engine decodes local files only (thumb_at refuses URLs itself).
+        // The whitelist is the main engine's exact round-4 list: the wrapper
+        // accepts that text and the hostile set ran against it. The brackets
+        // are part of the value because mpv splits the list at every comma.
+        // `access-references=no` stops a file from pulling in other files.
+        "demuxer-lavf-o": "protocol_whitelist=[http,https,tls,tcp,udp,rtp,crypto,httpproxy,data]",
+        "access-references": "no",
+    });
+    if test_run {
+        initial["ao"] = serde_json::json!("null");
+    }
+    serde_json::from_value(serde_json::json!({
+        "initialOptions": initial,
+        "observedProperties": { "eof-reached": "flag", "idle-active": "flag" },
+    }))
+    .map_err(|e| e.to_string())
+}
+
+/// Refuse anything that is not a plain local path before mpv sees it.
+/// A source that is empty, carries a `://` separator, or begins with a URL
+/// scheme (e.g. `https:`, `rtsp:`, `file:`) is not allowed: this engine only
+/// ever decodes the local file the main player already accepted.
+fn local_source(source: &str) -> Result<(), String> {
+    if source.trim().is_empty() {
+        return Err("A local file is required for a thumbnail.".to_string());
+    }
+    if source.contains("://") {
+        return Err(format!("Only local files can be thumbnailed: {source}"));
+    }
+    // A scheme is `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`. Windows
+    // drive letters ("C:\\...") are a single alpha followed by ':', so exclude
+    // the one-character case.
+    if let Some((scheme, rest)) = source.split_once(':') {
+        let is_scheme = scheme.len() > 1
+            && scheme
+                .chars()
+                .enumerate()
+                .all(|(i, c)| c.is_ascii_alphabetic() || (i > 0 && (c.is_ascii_digit() || c == '+' || c == '-' || c == '.')));
+        if is_scheme && !rest.starts_with('\\') && !rest.starts_with('/') {
+            return Err(format!("Only local files can be thumbnailed: {source}"));
+        }
+    }
+    Ok(())
+}
+
+/// Start the headless instance once and wait until it reports ready.
+fn ensure(app: &AppHandle) -> Result<(), String> {
+    if STARTED.swap(true, Ordering::SeqCst) {
+        return wait_ready();
+    }
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let test_run = crate::guard::is_test_run();
+        let config = match config_for(&out_dir(), test_run) {
+            Ok(config) => config,
+            Err(error) => {
+                paths::log(&format!("thumbs: start options refused: {error}"));
+                FAILED.store(true, Ordering::SeqCst);
+                return;
+            }
+        };
+        if test_run {
+            paths::log("thumbs: test run, no sound output (ao=null)");
+        }
+        match handle.mpv().init(config, LABEL) {
+            Ok(_) => {
+                let expected = crate::engine::expected_guard(LABEL);
+                let read = |name: &str| {
+                    handle
+                        .mpv()
+                        .get_property(name.to_string(), "string".to_string(), LABEL)
+                        .ok()
+                        .and_then(|value| value.as_str().map(|s| s.to_string()))
+                };
+                match crate::engine::verify_guard(&expected, read) {
+                    Ok(values) => {
+                        for (name, value) in &values {
+                            paths::log(&format!("thumbs: guard {name} = {value}"));
+                        }
+                    }
+                    Err(error) => {
+                        paths::log(&format!(
+                            "thumbs: guard refused: {error}; the engine will not grab frames"
+                        ));
+                        FAILED.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                let vo = handle
+                    .mpv()
+                    .get_property("vo".to_string(), "string".to_string(), LABEL)
+                    .ok()
+                    .and_then(|value| value.as_str().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                if vo.is_empty() {
+                    paths::log("thumbs: headless engine started without a vo");
+                    FAILED.store(true, Ordering::SeqCst);
+                    return;
+                }
+                paths::log(&format!("thumbs: headless engine ready (vo={vo})"));
+                READY.store(true, Ordering::SeqCst);
+                loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                }
+            }
+            Err(error) => {
+                paths::log(&format!("thumbs: init failed: {error}"));
+                FAILED.store(true, Ordering::SeqCst);
+            }
+        }
+    });
+    wait_ready()
+}
+
+fn wait_ready() -> Result<(), String> {
+    let started = Instant::now();
+    while started.elapsed() < WAIT {
+        if READY.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if FAILED.load(Ordering::SeqCst) {
+            return Err("The thumbnail engine could not start.".into());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    Err("The thumbnail engine did not answer.".into())
+}
+
+/// Cache key: the file identity plus a 10 second bucket, so scrubbing reuses
+/// the same frame instead of decoding the file again.
+fn cache_name(source: &str, seconds: f64) -> String {
+    let bucket = (seconds.max(0.0) / 10.0).floor() as u64;
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in source.as_bytes().iter().chain(bucket.to_le_bytes().iter()) {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}.jpg")
+}
+
+fn newest_frame(dir: &Path) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let name = path.file_name()?.to_string_lossy().to_string();
+        if !name.to_lowercase().ends_with(".jpg") {
+            continue;
+        }
+        let modified = entry.metadata().and_then(|m| m.modified()).ok()?;
+        if best.as_ref().map(|(stamp, _)| modified > *stamp).unwrap_or(true) {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+fn clear_frames(dir: &Path) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.to_lowercase().ends_with(".jpg") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn wait_for_frame(app: &AppHandle, dir: &Path) -> Option<PathBuf> {
+    let started = Instant::now();
+    let mut seen = false;
+    while started.elapsed() < WAIT {
+        if newest_frame(dir).is_some() {
+            // The image VO writes the file after the frame is on screen; a
+            // second look makes sure the bytes are there before the copy.
+            if seen {
+                return newest_frame(dir);
+            }
+            seen = true;
+        }
+        let _ = app
+            .mpv()
+            .get_property("time-pos".to_string(), "double".to_string(), LABEL);
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    newest_frame(dir)
+}
+
+/// Grab one frame. Returns the cached JPEG as a base64 data URL.
+pub fn grab(app: &AppHandle, source: &str, seconds: f64) -> Result<String, String> {
+    local_source(source)?;
+    let _gate = SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    ensure(app)?;
+    let target = cache_dir().join(cache_name(source, seconds));
+    if target.exists() {
+        if let Ok(bytes) = std::fs::read(&target) {
+            return Ok(data_url(&bytes));
+        }
+    }
+    let dir = out_dir();
+    clear_frames(&dir);
+    let time = seconds.max(0.0);
+    // `start` is a per-file option: setting it first makes the next load seek
+    // before the first frame, which avoids the loadfile options argument the
+    // plugin's wrapper rejects.
+    app.mpv()
+        .set_property(
+            "start",
+            &serde_json::Value::String(format!("+{time:.3}")),
+            LABEL,
+        )
+        .map_err(|e| format!("The thumbnail engine refused the start time: {e}"))?;
+    // The bubble shows the film that plays, so the player knows whether it is HDR.
+    let filter = if crate::export::source_is_hdr(app) {
+        format!("lavfi=[{}]", crate::export::HDR_CHAIN)
+    } else {
+        String::new()
+    };
+    app.mpv()
+        .set_property("vf", &serde_json::Value::String(filter), LABEL)
+        .map_err(|e| format!("The thumbnail engine refused the picture filter: {e}"))?;
+    app.mpv()
+        .command(
+            "loadfile",
+            &vec![
+                serde_json::Value::String(source.to_string()),
+                serde_json::Value::String("replace".to_string()),
+            ],
+            LABEL,
+        )
+        .map_err(|e| format!("The thumbnail engine refused the file: {e}"))?;
+    let frame = wait_for_frame(app, &dir).ok_or_else(|| "The thumbnail engine did not produce a frame.".to_string())?;
+    std::fs::create_dir_all(cache_dir()).map_err(|e| e.to_string())?;
+    std::fs::copy(&frame, &target).map_err(|e| format!("Could not cache the thumbnail: {e}"))?;
+    clear_frames(&dir);
+    let bytes = std::fs::read(&target).map_err(|e| format!("Could not read the thumbnail: {e}"))?;
+    Ok(data_url(&bytes))
+}
+
+fn data_url(bytes: &[u8]) -> String {
+    format!("data:image/jpeg;base64,{}", base64(bytes))
+}
+
+pub fn base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    for chunk in input.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        out.push(TABLE[(b[0] >> 2) as usize] as char);
+        out.push(TABLE[(((b[0] & 0b11) << 4) | (b[1] >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b[1] & 0b1111) << 2) | (b[2] >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b[2] & 0b111111) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[tauri::command]
+pub async fn thumb_at(app: AppHandle, path: String, seconds: f64) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || grab(&app, &path, seconds))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// A Windows-visible proof hook: where cached thumbnails live and how many exist.
+#[tauri::command]
+pub fn thumb_cache_info() -> Result<(String, usize), String> {
+    let dir = cache_dir();
+    let count = std::fs::read_dir(&dir)
+        .map(|entries| entries.flatten().filter(|e| e.path().extension().map(|x| x == "jpg").unwrap_or(false)).count())
+        .unwrap_or(0);
+    Ok((dir.to_string_lossy().to_string(), count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_known_vectors() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foob"), "Zm9vYg==");
+        assert_eq!(base64(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn the_cache_name_is_stable_and_bucketed() {
+        let a = cache_name(r"C:\Media\Film.mkv", 12.0);
+        let b = cache_name(r"C:\Media\Film.mkv", 19.9);
+        let c = cache_name(r"C:\Media\Film.mkv", 21.0);
+        let d = cache_name(r"C:\Media\Other.mkv", 12.0);
+        assert_eq!(a, b, "12s and 19.9s share the 10s bucket");
+        assert_ne!(a, c, "21s is the next bucket");
+        assert_ne!(a, d, "another file is another key");
+        assert!(a.ends_with(".jpg"));
+    }
+
+    #[test]
+    fn start_options_lock_down_the_engine() {
+        let dir = std::env::temp_dir().join(format!("goose-thumbs-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = config_for(&dir, false).expect("valid start options");
+        assert_eq!(config.initial_options.get("vo"), Some(&serde_json::json!("image")));
+        assert_eq!(config.initial_options.get("audio"), Some(&serde_json::json!("no")));
+        assert_eq!(config.initial_options.get("frames"), Some(&serde_json::json!("1")));
+        assert_eq!(config.initial_options.get("hwdec"), Some(&serde_json::json!("no")));
+        assert!(
+            !config.initial_options.contains_key("ao"),
+            "a real run leaves the audio output alone"
+        );
+        assert_eq!(
+            config.initial_options.get("demuxer-lavf-o"),
+            Some(&serde_json::json!(
+                "protocol_whitelist=[http,https,tls,tcp,udp,rtp,crypto,httpproxy,data]"
+            ))
+        );
+        assert_eq!(
+            config.initial_options.get("access-references"),
+            Some(&serde_json::json!("no"))
+        );
+        let test_config = config_for(&dir, true).expect("valid start options");
+        assert_eq!(
+            test_config.initial_options.get("ao"),
+            Some(&serde_json::json!("null")),
+            "a test run must not reach an audio device"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_source_refuses_urls_and_empty_strings() {
+        assert!(local_source("").is_err(), "an empty source is refused");
+        assert!(local_source("   ").is_err(), "a whitespace-only source is refused");
+        assert!(local_source("https://example.com/video.mkv").is_err());
+        assert!(local_source("rtsp://camera.local/stream").is_err());
+        assert!(local_source("file:///C:/Media/Film.mkv").is_err());
+        assert!(local_source("httpproxy://proxy:8080").is_err());
+    }
+
+    #[test]
+    fn local_source_accepts_windows_paths() {
+        assert!(local_source(r"C:\Media\Film.mkv").is_ok());
+        assert!(local_source(r"D:\Media\episode 10.mkv").is_ok());
+        assert!(local_source(r"\\server\share\Film.mkv").is_ok());
+        assert!(local_source("/mnt/media/Film.mkv").is_ok());
+    }
+}

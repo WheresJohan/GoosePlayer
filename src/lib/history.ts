@@ -1,0 +1,72 @@
+/**
+ * TypeScript wrappers for the history/queue Tauri commands implemented in
+ * `src-tauri/src/history.rs`. Integration into `src/lib/api.ts` is optional:
+ * these functions call `invoke` directly so no existing file needs editing.
+ */
+import { invoke } from "@tauri-apps/api/core";
+
+export type HistoryKind = "file" | "url" | "station" | string;
+
+export interface HistoryEntry {
+  id: number;
+  source: string;
+  title: string;
+  kind: HistoryKind;
+  position: number;
+  duration: number;
+  updated: number;
+}
+
+export interface HistoryRecord {
+  source: string;
+  title: string;
+  kind: HistoryKind;
+  position: number;
+  duration: number;
+}
+
+export interface QueueEntry {
+  id: number;
+  source: string;
+  title: string;
+  position: number;
+}
+
+export interface QueueAdd {
+  source: string;
+  title: string;
+}
+
+export interface SaveResult {
+  path: string;
+  count: number;
+}
+
+export interface LoadResult {
+  entries: QueueEntry[];
+  count: number;
+}
+
+export const historyApi = {
+  record: (record: HistoryRecord) =>
+    invoke<HistoryEntry>("history_record", { record }),
+  recent: (limit = 50) => invoke<HistoryEntry[]>("history_recent", { limit }),
+  inProgress: (limit = 20) =>
+    invoke<HistoryEntry[]>("history_in_progress", { limit }),
+  search: (query: string, limit = 50) =>
+    invoke<HistoryEntry[]>("history_search", { query, limit }),
+  resume: (source: string, enabled: boolean) =>
+    invoke<number | null>("history_resume", { source, enabled }),
+  clear: () => invoke<void>("history_clear"),
+  clearOne: (source: string) => invoke<void>("history_clear_one", { source }),
+};
+
+export const queueApi = {
+  get: () => invoke<QueueEntry[]>("queue_get"),
+  set: (items: QueueAdd[]) => invoke<QueueEntry[]>("queue_set", { items }),
+  reorder: (from: number, to: number) =>
+    invoke<QueueEntry[]>("queue_reorder_cmd", { from, to }),
+  save: (path: string) => invoke<SaveResult>("queue_save", { path }),
+  load: (path: string, natural = true) =>
+    invoke<LoadResult>("queue_load", { path, natural }),
+};

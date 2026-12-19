@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-open-scan-due"
+description = "Enables the library_open_scan_due command without any pre-configured scope."
+commands.allow = ["library_open_scan_due"]
+
+[[permission]]
+identifier = "deny-library-open-scan-due"
+description = "Denies the library_open_scan_due command without any pre-configured scope."
+commands.deny = ["library_open_scan_due"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-yt-install"
+description = "Enables the yt_install command without any pre-configured scope."
+commands.allow = ["yt_install"]
+
+[[permission]]
+identifier = "deny-yt-install"
+description = "Denies the yt_install command without any pre-configured scope."
+commands.deny = ["yt_install"]

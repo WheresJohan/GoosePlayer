@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-youtube-status"
+description = "Enables the youtube_status command without any pre-configured scope."
+commands.allow = ["youtube_status"]
+
+[[permission]]
+identifier = "deny-youtube-status"
+description = "Denies the youtube_status command without any pre-configured scope."
+commands.deny = ["youtube_status"]

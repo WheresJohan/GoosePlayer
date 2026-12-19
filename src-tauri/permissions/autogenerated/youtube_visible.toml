@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-youtube-visible"
+description = "Enables the youtube_visible command without any pre-configured scope."
+commands.allow = ["youtube_visible"]
+
+[[permission]]
+identifier = "deny-youtube-visible"
+description = "Denies the youtube_visible command without any pre-configured scope."
+commands.deny = ["youtube_visible"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-resume"
+description = "Enables the get_resume command without any pre-configured scope."
+commands.allow = ["get_resume"]
+
+[[permission]]
+identifier = "deny-get-resume"
+description = "Denies the get_resume command without any pre-configured scope."
+commands.deny = ["get_resume"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tmdb-remove"
+description = "Enables the tmdb_remove command without any pre-configured scope."
+commands.allow = ["tmdb_remove"]
+
+[[permission]]
+identifier = "deny-tmdb-remove"
+description = "Denies the tmdb_remove command without any pre-configured scope."
+commands.deny = ["tmdb_remove"]
