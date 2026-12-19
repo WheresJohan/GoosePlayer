@@ -10,6 +10,8 @@
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 use crate::library;
 
 /// G4.1: at most 5,000 files in one scan; the rest comes with the next scan.
@@ -153,12 +155,13 @@ fn dotted_year(text: &str) -> Option<(String, i64)> {
 }
 
 fn series_parts(text: &str) -> Option<String> {
-    let upper = text.to_uppercase();
-    // S01E02 / S1E2 / S01.E02 / S01 E02
-    let bytes = upper.as_bytes();
+    // ASCII-only case folding over the original bytes keeps every slice offset
+    // a real character boundary: Unicode uppercasing can lengthen a title
+    // (ı -> I, ß -> SS) and shift the markers away from the original string.
+    let bytes = text.as_bytes();
     let mut index = 0;
     while index + 2 < bytes.len() {
-        if bytes[index] == b'S' && bytes[index + 1].is_ascii_digit() {
+        if (bytes[index] == b'S' || bytes[index] == b's') && bytes[index + 1].is_ascii_digit() {
             let mut cursor = index + 1;
             while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
                 cursor += 1;
@@ -167,7 +170,7 @@ fn series_parts(text: &str) -> Option<String> {
             if gap < bytes.len() && (bytes[gap] == b'.' || bytes[gap] == b' ') {
                 gap += 1;
             }
-            if gap < bytes.len() && bytes[gap] == b'E' {
+            if gap < bytes.len() && (bytes[gap] == b'E' || bytes[gap] == b'e') {
                 let mut after = gap + 1;
                 while after < bytes.len() && bytes[after].is_ascii_digit() {
                     after += 1;
@@ -206,17 +209,79 @@ fn series_parts(text: &str) -> Option<String> {
     None
 }
 
-/// G4.1: the stamp of a source folder, `<mtime_ms>|<path>`, kept in the
-/// settings so opening the Library can tell whether a folder changed.
-pub fn folder_stamp(path: &Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    let time = meta
-        .modified()
+fn modified_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
         .ok()
         .and_then(|value| value.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|value| value.as_millis() as i64)
-        .unwrap_or(0);
-    Some(format!("{time}|{}", path.to_string_lossy()))
+        .unwrap_or(0)
+}
+
+fn hash_tree(
+    folder: &Path,
+    relative: &str,
+    hasher: &mut Sha256,
+) -> Option<()> {
+    let meta = std::fs::metadata(folder).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    hasher.update(b"dir\0");
+    hasher.update((relative.len() as u64).to_be_bytes());
+    hasher.update(relative.as_bytes());
+    hasher.update(modified_ms(&meta).to_be_bytes());
+    let mut entries: Vec<(String, PathBuf, bool, i64, u64)> = Vec::new();
+    for entry in std::fs::read_dir(folder).ok()? {
+        let entry = entry.ok()?;
+        let meta = entry.metadata().ok()?;
+        if hidden(&meta) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        let is_dir = meta.is_dir();
+        entries.push((name, path, is_dir, modified_ms(&meta), meta.len()));
+    }
+    entries.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then(a.0.cmp(&b.0)));
+    for (name, child, is_dir, time, len) in entries {
+        let child_relative = if relative.is_empty() {
+            name.clone()
+        } else {
+            format!("{relative}/{name}")
+        };
+        if is_dir {
+            hash_tree(&child, &child_relative, hasher)?;
+        } else {
+            hasher.update(b"file\0");
+            hasher.update((child_relative.len() as u64).to_be_bytes());
+            hasher.update(child_relative.as_bytes());
+            hasher.update((len as i64).to_be_bytes());
+            hasher.update(time.to_be_bytes());
+        }
+    }
+    Some(())
+}
+
+/// G4.1: the stamp of a source folder, `<mtime_ms>|<path>|<tree>`, kept in the
+/// settings so opening the Library can tell whether anything in the tree
+/// changed. The tree digest covers every nested directory and entry (excluding
+/// hidden/system entries, exactly as the scan excludes them), so a file
+/// restored or added in a subfolder invalidates a snapshot taken at the root.
+pub fn folder_stamp(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_dir() {
+        return None;
+    }
+    let time = modified_ms(&meta);
+    let mut hasher = Sha256::new();
+    hasher.update(b"goose-library-stamp-v2\0");
+    hash_tree(path, "", &mut hasher)?;
+    let digest: String = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Some(format!("{time}|{}|{digest}", path.to_string_lossy()))
 }
 
 /// G4.1: is a scan due? True when any source's stamp differs from the stored
@@ -227,6 +292,9 @@ pub fn due(stored: &[String], sources: &[String]) -> (bool, Vec<String>) {
     let mut changed = stored.len() != sources.len();
     for source in sources {
         let Some(stamp) = folder_stamp(Path::new(source)) else {
+            // An unavailable source cannot be called current: a scan is due so
+            // the library can retry instead of quietly accepting a partial view.
+            changed = true;
             continue;
         };
         if !stored.iter().any(|kept| kept == &stamp) {
@@ -261,26 +329,76 @@ pub struct Scanned {
     pub file_time: i64,
 }
 
-/// G4.1: read one source folder, folders first, in natural order, skipping
-/// hidden folders and non-media files, and stopping at `limit` files.
-pub fn scan_folder(folder: &Path, limit: usize) -> Vec<Scanned> {
-    let mut out = Vec::new();
-    walk(folder, limit, &mut out);
-    out.sort_by(|a, b| library::natural_cmp(&a.path, &b.path));
-    out
+/// What went wrong while reading a source folder. Hidden/system entries and
+/// non-media files are deliberate exclusions, never failures.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TraversalStatus {
+    /// Folders that could not be opened (the root included).
+    pub directory_errors: usize,
+    /// Entries the directory iterator gave up on.
+    pub iterator_errors: usize,
+    /// Entries or media files whose metadata could not be read.
+    pub metadata_errors: usize,
+    /// The scan reached its per-folder file limit and stopped early.
+    pub capped: bool,
 }
 
-fn walk(folder: &Path, limit: usize, out: &mut Vec<Scanned>) {
+impl TraversalStatus {
+    pub fn incomplete(&self) -> bool {
+        self.directory_errors > 0
+            || self.iterator_errors > 0
+            || self.metadata_errors > 0
+            || self.capped
+    }
+}
+
+/// One folder's scan result together with whether the traversal was complete.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FolderScan {
+    pub files: Vec<Scanned>,
+    pub status: TraversalStatus,
+}
+
+/// G4.1: read one source folder, folders first, in natural order, skipping
+/// hidden folders and non-media files, and stopping at `limit` files. Any
+/// failure or cap marks the traversal incomplete so callers keep old metadata.
+pub fn scan_folder(folder: &Path, limit: usize) -> FolderScan {
+    let mut out = Vec::new();
+    let mut status = TraversalStatus::default();
+    walk(folder, limit, &mut out, &mut status);
+    out.sort_by(|a, b| library::natural_cmp(&a.path, &b.path));
+    FolderScan { files: out, status }
+}
+
+fn walk(folder: &Path, limit: usize, out: &mut Vec<Scanned>, status: &mut TraversalStatus) {
     if out.len() >= limit {
+        status.capped = true;
         return;
     }
-    let Ok(read) = std::fs::read_dir(folder) else {
-        return;
+    let read = match std::fs::read_dir(folder) {
+        Ok(read) => read,
+        Err(_) => {
+            status.directory_errors += 1;
+            return;
+        }
     };
     let mut folders: Vec<PathBuf> = Vec::new();
     let mut files: Vec<PathBuf> = Vec::new();
-    for entry in read.flatten() {
-        let Ok(meta) = entry.metadata() else { continue };
+    for entry in read {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                status.iterator_errors += 1;
+                continue;
+            }
+        };
+        let meta = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(_) => {
+                status.metadata_errors += 1;
+                continue;
+            }
+        };
         if hidden(&meta) {
             continue;
         }
@@ -294,9 +412,16 @@ fn walk(folder: &Path, limit: usize, out: &mut Vec<Scanned>) {
     files.sort_by(|a, b| library::natural_cmp(&a.to_string_lossy(), &b.to_string_lossy()));
     for file in files {
         if out.len() >= limit {
+            status.capped = true;
             return;
         }
-        let Ok(meta) = std::fs::metadata(&file) else { continue };
+        let meta = match std::fs::metadata(&file) {
+            Ok(meta) => meta,
+            Err(_) => {
+                status.metadata_errors += 1;
+                continue;
+            }
+        };
         let stem = file
             .file_stem()
             .map(|name| name.to_string_lossy().to_string())
@@ -319,9 +444,10 @@ fn walk(folder: &Path, limit: usize, out: &mut Vec<Scanned>) {
     }
     for folder in folders {
         if out.len() >= limit {
+            status.capped = true;
             return;
         }
-        walk(&folder, limit, out);
+        walk(&folder, limit, out, status);
     }
 }
 
@@ -384,6 +510,83 @@ mod tests {
     }
 
     #[test]
+    fn unicode_episode_names_parse_and_scan_without_a_panic() {
+        assert_eq!(named("AnlatıS01E01"), ("Anlatı".into(), None, "series".into()));
+        assert_eq!(named("Kırık S01E01"), ("Kırık".into(), None, "series".into()));
+        assert_eq!(named("Anlatı1x02"), ("Anlatı".into(), None, "series".into()));
+        assert_eq!(named("Anlatı s01e02"), ("Anlatı".into(), None, "series".into()));
+        assert_eq!(named("Kırık 1X02"), ("Kırık".into(), None, "series".into()));
+        assert_eq!(named("日本語 S01E01"), ("日本語".into(), None, "series".into()));
+        assert_eq!(named("Kırık Film"), ("Kırık Film".into(), None, "other".into()));
+        assert_eq!(named("Breaking Bad S01E02"), ("Breaking Bad".into(), None, "series".into()));
+
+        let dir = std::env::temp_dir().join(format!("gp5-unicode-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "AnlatıS01E01.mkv",
+            "Kırık S01E01.mkv",
+            "Anlatı1x02.mkv",
+            "日本語 S01E01.mkv",
+            "plain clip.mp4",
+            "ZZ following.mkv",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let found = scan_folder(&dir, SCAN_LIMIT);
+        assert!(!found.status.incomplete(), "{:?}", found.status);
+        let found = found.files;
+        let paths: Vec<String> = found.iter().map(|file| file.path.clone()).collect();
+        assert!(paths.iter().any(|path| path.ends_with("ZZ following.mkv")), "the following file is indexed too");
+        assert_eq!(found.len(), 6);
+        let titles: Vec<&str> = found.iter().map(|file| file.title.as_str()).collect();
+        assert!(titles.contains(&"Anlatı"), "{titles:?}");
+        assert!(titles.contains(&"Kırık"), "{titles:?}");
+        assert!(titles.contains(&"日本語"), "{titles:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_or_capped_source_reports_an_incomplete_scan() {
+        let missing = std::env::temp_dir().join(format!("gp5-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let result = scan_folder(&missing, SCAN_LIMIT);
+        assert!(result.files.is_empty());
+        assert!(result.status.directory_errors >= 1);
+        assert!(result.status.incomplete());
+
+        let dir = std::env::temp_dir().join(format!("gp5-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("root clip.mkv"), b"x").unwrap();
+        std::fs::write(dir.join("nested/inside clip.mkv"), b"x").unwrap();
+        let clean = scan_folder(&dir, SCAN_LIMIT);
+        assert!(!clean.status.incomplete(), "{:?}", clean.status);
+        assert_eq!(clean.files.len(), 2);
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir.join("nested"))
+                .unwrap();
+            let partial = scan_folder(&dir, SCAN_LIMIT);
+            assert!(partial.status.incomplete(), "a nested unreadable folder is counted: {:?}", partial.status);
+            assert!(partial.files.iter().any(|file| file.title == "root clip"));
+            drop(held);
+        }
+        let capped = scan_folder(&dir, 1);
+        assert!(capped.status.capped);
+        assert!(capped.status.incomplete());
+        assert_eq!(capped.files.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_scan_is_due_when_a_source_folder_moves() {
         let dir = std::env::temp_dir().join(format!("gp5-due-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -399,7 +602,7 @@ mod tests {
         // that disappears does.
         std::fs::remove_dir_all(&dir).unwrap();
         let (changed, stamps) = due(&again, &sources);
-        assert!(!changed, "a folder that cannot be read is not a change");
+        assert!(changed, "a folder that cannot be read cannot stay current");
         assert!(stamps.is_empty());
         let (changed, _) = due(&again, &[]);
         assert!(changed, "removing a source is a reason");
@@ -416,13 +619,16 @@ mod tests {
         std::fs::write(dir.join("Show S01/Episode One S01E01.mkv"), b"x").unwrap();
         std::fs::write(dir.join("Show S01/Episode Two S01E02.mkv"), b"x").unwrap();
         let found = scan_folder(&dir, SCAN_LIMIT);
+        assert!(!found.status.incomplete(), "{:?}", found.status);
+        let found = found.files;
         let names: Vec<&str> = found.iter().map(|file| file.title.as_str()).collect();
         assert_eq!(names, vec!["Film One", "Film Two", "Episode One", "Episode Two"]);
         assert_eq!(found[0].year, Some(2001));
         assert_eq!(found[2].kind, "series");
         assert_eq!(found[3].title, "Episode Two");
         let limited = scan_folder(&dir, 2);
-        assert_eq!(limited.len(), 2, "a scan stops at its limit");
+        assert_eq!(limited.files.len(), 2, "a scan stops at its limit");
+        assert!(limited.status.capped, "a capped scan is incomplete");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,16 +1,33 @@
 /**
- * Queue store: holds an ordered list of queue entries and offers reorder,
- * playlist save/load and natural sorting. Backed by the SQLite queue through
- * `queueApi`; all mutations mirror to the store so the UI updates instantly.
+ * Queue store: holds the single ordered queue used by the panel, playback and
+ * persistence. Entries keep their playback metadata (duration, kind) and a
+ * stable occurrence id so moving a duplicate path keeps the playing occurrence
+ * selected. Mutations update both views optimistically and persist through
+ * SQLite in order; a failure rolls back and surfaces the error.
  */
 import type { QueueAdd, QueueEntry } from "./history";
 import { queueApi } from "./history";
+import type { QueueItem } from "./types";
+
+export interface QueueStoreEntry extends QueueEntry {
+  /** Stable in-memory occurrence id (duplicates stay distinct through moves). */
+  uid?: number;
+  duration?: number | null;
+  kind?: string;
+}
 
 export interface QueueStoreState {
-  entries: QueueEntry[];
+  entries: QueueStoreEntry[];
   currentIndex: number;
   loading: boolean;
   error: string | null;
+}
+
+export interface QueuePlaybackAdapter {
+  /** Apply the store order/current occurrence to the live player queue. */
+  replace(entries: QueueStoreEntry[], currentIndex: number): void;
+  /** Play this occurrence in the existing ordered list. */
+  play(index: number, entries: QueueStoreEntry[]): void | Promise<void>;
 }
 
 /** Compare strings so numbers compare numerically ("episode 2" before "episode 10"). */
@@ -47,6 +64,24 @@ export function reorder<T>(items: T[], from: number, to: number): T[] {
   return next;
 }
 
+let nextOccurrenceUid = 1;
+
+function cloneEntries(entries: QueueStoreEntry[]): QueueStoreEntry[] {
+  return entries.map((entry) => ({ ...entry }));
+}
+
+export function queueEntriesFromItems(items: QueueItem[]): QueueStoreEntry[] {
+  return items.map((item, index) => ({
+    id: 0,
+    uid: nextOccurrenceUid++,
+    source: item.path,
+    title: item.name,
+    position: index,
+    duration: item.duration,
+    kind: item.kind,
+  }));
+}
+
 /**
  * A minimal reactive store with Svelte 5 `$state`-like behaviour that also
  * works in plain TS tests: callers subscribe with `subscribe` and read `state`.
@@ -60,6 +95,18 @@ export class QueueStore {
   };
 
   private listeners = new Set<(state: QueueStoreState) => void>();
+  private adapter: QueuePlaybackAdapter | null = null;
+  private revision = 0;
+  private queueEpoch = 0;
+  private persistChain: Promise<void> = Promise.resolve();
+  private baseline: { entries: QueueStoreEntry[]; currentIndex: number } = {
+    entries: [],
+    currentIndex: -1,
+  };
+
+  attach(adapter: QueuePlaybackAdapter): void {
+    this.adapter = adapter;
+  }
 
   subscribe(fn: (state: QueueStoreState) => void): () => void {
     this.listeners.add(fn);
@@ -72,56 +119,229 @@ export class QueueStore {
     for (const fn of this.listeners) fn(next);
   }
 
-  /** Pull the current queue from SQLite. */
+  private currentUid(entries: QueueStoreEntry[], index: number): number | undefined {
+    if (index < 0 || index >= entries.length) return undefined;
+    return entries[index]?.uid;
+  }
+
+  private indexOfUid(entries: QueueStoreEntry[], uid: number | undefined): number {
+    if (uid === undefined) return -1;
+    return entries.findIndex((entry) => entry.uid === uid);
+  }
+
+  private rememberBaseline(entries: QueueStoreEntry[], currentIndex: number) {
+    this.baseline = { entries: cloneEntries(entries), currentIndex };
+  }
+
+  private ensureBaseline() {
+    if (this.baseline.entries.length === 0 && this.state.entries.length > 0) {
+      this.rememberBaseline(this.state.entries, this.state.currentIndex);
+    }
+  }
+
+  /** Replace the order/current occurrence from the live playback queue. */
+  replaceFromPlayback(items: QueueItem[], index: number, persist = true): void {
+    const entries = queueEntriesFromItems(items);
+    this.queueEpoch += 1;
+    this.revision += 1;
+    const revision = this.revision;
+    const currentIndex = index >= 0 && index < entries.length ? index : entries.length ? 0 : -1;
+    this.emit({ ...this.state, entries, currentIndex, error: null });
+    this.rememberBaseline(entries, currentIndex);
+    if (persist && entries.length) {
+      void this.enqueuePersist(entries, currentIndex, revision, false);
+    }
+  }
+
+  /** Player moved to another occurrence without changing the list order. */
+  setCurrentIndex(index: number): void {
+    if (index === this.state.currentIndex) return;
+    this.emit({ ...this.state, currentIndex: index });
+  }
+
+  /** Home/start screen clears the live playback list without erasing storage. */
+  clearPlayback(): void {
+    this.queueEpoch += 1;
+    this.revision += 1;
+    this.emit({ ...this.state, entries: [], currentIndex: -1 });
+    this.baseline = { entries: [], currentIndex: -1 };
+  }
+
+  /** Play one occurrence from the existing ordered list. */
+  async play(index: number): Promise<void> {
+    if (index < 0 || index >= this.state.entries.length) return;
+    this.setCurrentIndex(index);
+    await this.adapter?.play(index, this.state.entries);
+  }
+
+  private restoreBaseline(message: string): void {
+    const playingUid = this.currentUid(this.state.entries, this.state.currentIndex);
+    const restore = cloneEntries(this.baseline.entries);
+    let currentIndex = this.indexOfUid(restore, playingUid);
+    if (currentIndex < 0) {
+      currentIndex = restore.length
+        ? Math.min(Math.max(this.state.currentIndex, 0), restore.length - 1)
+        : -1;
+    }
+    this.emit({
+      ...this.state,
+      entries: restore,
+      currentIndex,
+      error: message,
+    });
+    this.adapter?.replace(restore, currentIndex);
+  }
+
+  private enqueuePersist(
+    entries: QueueStoreEntry[],
+    currentIndex: number,
+    revision: number,
+    rollbackOnFailure: boolean,
+  ): Promise<void> {
+    const items: QueueAdd[] = entries.map((entry) => {
+      const item: QueueAdd = { source: entry.source, title: entry.title };
+      if (entry.kind) item.kind = entry.kind;
+      if (entry.duration !== undefined && entry.duration !== null) item.duration = entry.duration;
+      return item;
+    });
+    const epoch = this.queueEpoch;
+    const job = this.persistChain.then(async () => {
+      try {
+        await queueApi.set(items);
+        if (this.queueEpoch !== epoch) return; // Home or a new queue replaced this list
+        // Even when a newer edit is already pending, this write is now the
+        // last committed order and must be the rollback target if the newer
+        // write fails. Do not replace the newer pending visible state.
+        this.rememberBaseline(entries, this.baseline.currentIndex);
+        if (this.revision === revision && this.state.error !== null) {
+          this.emit({ ...this.state, error: null });
+        }
+      } catch (error) {
+        if (this.queueEpoch !== epoch) return; // stale queue boundary
+        const message = String(error);
+        if (this.revision === revision && rollbackOnFailure) {
+          this.restoreBaseline(message);
+        } else {
+          this.emit({ ...this.state, error: message });
+        }
+      }
+    });
+    this.persistChain = job;
+    return job;
+  }
+
+  /** Pull the current queue from SQLite, discarding a response older than an edit. */
   async load(): Promise<void> {
     this.emit({ ...this.state, loading: true, error: null });
     try {
-      const entries = await queueApi.get();
-      this.emit({ ...this.state, entries, loading: false });
+      await this.persistChain;
+      const revision = this.revision;
+      const rows = await queueApi.get();
+      if (this.revision !== revision) {
+        // A newer edit or playback change happened while SQLite was answering.
+        this.emit({ ...this.state, loading: false });
+        return;
+      }
+      const loaded = this.reconcileRows(rows, this.state.entries);
+      const oldPlaying = this.currentUid(this.state.entries, this.state.currentIndex);
+      let currentIndex = this.indexOfUid(loaded, oldPlaying);
+      if (currentIndex < 0 && this.state.currentIndex < 0) {
+        currentIndex = loaded.length ? 0 : -1;
+      }
+      this.queueEpoch += 1;
+      this.revision += 1;
+      this.emit({ ...this.state, entries: loaded, currentIndex, loading: false, error: null });
+      this.rememberBaseline(loaded, currentIndex);
+      this.adapter?.replace(loaded, currentIndex);
     } catch (error) {
       this.emit({ ...this.state, loading: false, error: String(error) });
     }
   }
 
-  /** Replace the queue with a new list of sources. */
-  async set(items: QueueAdd[]): Promise<void> {
-    try {
-      const entries = await queueApi.set(items);
-      this.emit({ ...this.state, entries, error: null });
-    } catch (error) {
-      this.emit({ ...this.state, error: String(error) });
+  private reconcileRows(rows: QueueEntry[], existing: QueueStoreEntry[]): QueueStoreEntry[] {
+    const pools = new Map<string, QueueStoreEntry[]>();
+    for (const entry of existing) {
+      const list = pools.get(entry.source) ?? [];
+      list.push(entry);
+      pools.set(entry.source, list);
     }
+    return rows.map((row, index) => {
+      const pool = pools.get(row.source);
+      const match = pool?.shift();
+      const storedKind = typeof row.kind === "string" && row.kind ? row.kind : undefined;
+      const storedDuration =
+        row.duration === undefined ? undefined : row.duration;
+      return {
+        id: row.id,
+        uid: match?.uid ?? nextOccurrenceUid++,
+        source: row.source,
+        title: row.title,
+        position: row.position ?? index,
+        duration: match?.duration ?? storedDuration,
+        kind: match?.kind ?? storedKind,
+      };
+    });
   }
 
-  /**
-   * Reorder optimistically, then persist. If persistence fails the old order
-   * is restored and the error is surfaced.
-   */
+  /** Replace the queue with a new list of sources. */
+  async set(items: QueueAdd[]): Promise<void> {
+    this.ensureBaseline();
+    const entries = items.map((item, index) => ({
+      id: 0,
+      uid: nextOccurrenceUid++,
+      source: item.source,
+      title: item.title,
+      position: index,
+    }));
+    const oldPlaying = this.currentUid(this.state.entries, this.state.currentIndex);
+    const playingSource = this.state.entries[this.state.currentIndex]?.source;
+    let currentIndex = 0;
+    if (playingSource !== undefined) {
+      currentIndex = entries.findIndex((entry) => entry.source === playingSource);
+    } else if (!entries.length) {
+      currentIndex = -1;
+    }
+    this.queueEpoch += 1;
+    this.revision += 1;
+    const revision = this.revision;
+    this.emit({ ...this.state, entries, currentIndex, error: null });
+    this.adapter?.replace(entries, currentIndex);
+    await this.enqueuePersist(entries, currentIndex, revision, true);
+  }
+
+  /** Replace the queue order optimistically, keeping the playing occurrence selected. */
   async reorder(from: number, to: number): Promise<void> {
+    this.ensureBaseline();
     const before = this.state.entries;
     if (from === to || from < 0 || from >= before.length || to < 0 || to >= before.length) {
       return;
     }
-    const optimistic = reorder(before, from, to).map((entry, index) => ({
-      ...entry,
-      position: index,
-    }));
-    this.emit({ ...this.state, entries: optimistic });
-    try {
-      const entries = await queueApi.reorder(from, to);
-      this.emit({ ...this.state, entries, error: null });
-    } catch (error) {
-      this.emit({ ...this.state, entries: before, error: String(error) });
-    }
+    const playing = this.currentUid(before, this.state.currentIndex);
+    const moved = reorder(before, from, to).map((entry, index) => ({ ...entry, position: index }));
+    const currentIndex = this.indexOfUid(moved, playing);
+    this.revision += 1;
+    const revision = this.revision;
+    this.emit({ ...this.state, entries: moved, currentIndex, error: null });
+    this.adapter?.replace(moved, currentIndex);
+    await this.enqueuePersist(moved, currentIndex, revision, true);
   }
 
   /** Sort the current queue naturally and persist the new order. */
   async sortNaturally(): Promise<void> {
-    const sorted = this.state.entries
+    this.ensureBaseline();
+    const before = this.state.entries;
+    if (before.length < 2) return;
+    const playing = this.currentUid(before, this.state.currentIndex);
+    const sorted = before
       .slice()
-      .sort((a, b) => naturalCompare(a.title, b.title) || naturalCompare(a.source, b.source));
-    const adds: QueueAdd[] = sorted.map((e) => ({ source: e.source, title: e.title }));
-    await this.set(adds);
+      .sort((a, b) => naturalCompare(a.title, b.title) || naturalCompare(a.source, b.source))
+      .map((entry, index) => ({ ...entry, position: index }));
+    const currentIndex = this.indexOfUid(sorted, playing);
+    this.revision += 1;
+    const revision = this.revision;
+    this.emit({ ...this.state, entries: sorted, currentIndex, error: null });
+    this.adapter?.replace(sorted, currentIndex);
+    await this.enqueuePersist(sorted, currentIndex, revision, true);
   }
 
   /** Save the persisted queue to an m3u/m3u8 file. */
@@ -135,12 +355,34 @@ export class QueueStore {
     }
   }
 
-  /** Load a playlist file, optionally natural-sorting its entries. */
+  /** Load a playlist file, synchronizing both the panel and playback order. */
   async loadPlaylist(path: string, natural = true): Promise<number> {
     this.emit({ ...this.state, loading: true, error: null });
     try {
+      await this.persistChain;
+      const revision = this.revision;
       const result = await queueApi.load(path, natural);
-      this.emit({ ...this.state, entries: result.entries, loading: false });
+      if (this.revision !== revision) {
+        this.emit({ ...this.state, loading: false });
+        return result.count;
+      }
+      const entries = this.reconcileRows(result.entries, this.state.entries);
+      const oldPlaying = this.state.entries[this.state.currentIndex];
+      let currentIndex = -1;
+      if (oldPlaying) {
+        const sameSource = this.state.entries.filter((entry) => entry.source === oldPlaying.source);
+        const rank = sameSource.findIndex((entry) => entry.uid === oldPlaying.uid);
+        const candidates = entries.filter((entry) => entry.source === oldPlaying.source);
+        const match = candidates[rank] ?? candidates[0];
+        currentIndex = match ? entries.indexOf(match) : -1;
+      } else if (entries.length) {
+        currentIndex = 0;
+      }
+      this.queueEpoch += 1;
+      this.revision += 1;
+      this.emit({ ...this.state, entries, currentIndex, loading: false, error: null });
+      this.rememberBaseline(entries, currentIndex);
+      this.adapter?.replace(entries, currentIndex);
       return result.count;
     } catch (error) {
       this.emit({ ...this.state, loading: false, error: String(error) });

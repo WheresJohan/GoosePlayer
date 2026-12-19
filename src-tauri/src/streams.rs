@@ -27,6 +27,9 @@ pub struct Job {
     pub title: String,
     pub formats: Vec<StreamFormat>,
     pub is_live: bool,
+    /// The page URL this job was resolved from (used to release a cleared
+    /// source's suppression when playback starts).
+    pub source: String,
 }
 
 fn jobs() -> &'static Mutex<HashMap<String, Job>> {
@@ -131,6 +134,7 @@ mod tests {
             title: "A video".into(),
             formats: vec![format(1080, None), format(720, None), format(480, None)],
             is_live: false,
+            source: String::new(),
         }
     }
 

@@ -62,6 +62,10 @@ describe("history API wrappers", () => {
     invoke.mockResolvedValueOnce(undefined);
     await historyApi.clearOne("a.mkv");
     expect(invoke).toHaveBeenCalledWith("history_clear_one", { source: "a.mkv" });
+
+    invoke.mockResolvedValueOnce(2);
+    expect(await historyApi.clearInProgress()).toBe(2);
+    expect(invoke).toHaveBeenCalledWith("history_clear_in_progress");
   });
 
   it("reads a resume position only when enabled", async () => {
@@ -116,7 +120,13 @@ describe("queue store", () => {
 
     await store.reorder(2, 0);
 
-    expect(invoke).toHaveBeenCalledWith("queue_reorder_cmd", { from: 2, to: 0 });
+    expect(invoke).toHaveBeenCalledWith("queue_set", {
+      items: [
+        { source: "c", title: "C" },
+        { source: "a", title: "A" },
+        { source: "b", title: "B" },
+      ],
+    });
     expect(store.state.entries.map((e) => e.source)).toEqual(["c", "a", "b"]);
     expect(store.state.entries.map((e) => e.position)).toEqual([0, 1, 2]);
   });

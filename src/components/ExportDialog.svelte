@@ -12,6 +12,7 @@
   let gifWidth = $state(480);
   let gifFps = $state(15);
   let busy = $state(false);
+  let cancelling = $state(false);
   let progress = $state(0);
   let message = $state("");
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -27,6 +28,7 @@
         busy = s.running;
         progress = s.progress;
         message = s.message;
+        if (!s.running) cancelling = false;
         if (busy) poll();
       })
       .catch(() => undefined);
@@ -45,6 +47,7 @@
         message = s.message;
         busy = s.running;
         if (!s.running) {
+          cancelling = false;
           if (timer) clearInterval(timer);
           timer = null;
           if (s.output) notify(`Clip saved: ${s.output}`, { tone: "ok", ms: 6000 });
@@ -57,6 +60,7 @@
 
   async function run() {
     if (!ready) return;
+    cancelling = false;
     busy = true;
     message = "Exporting…";
     progress = 0;
@@ -77,22 +81,27 @@
       notify(message, { tone: "warn", ms: 6000 });
     } finally {
       busy = false;
+      cancelling = false;
       if (timer) clearInterval(timer);
       timer = null;
     }
   }
 
   async function cancel() {
+    if (cancelling) return;
+    cancelling = true;
+    message = "Cancelling…";
     try {
+      // Only request cancellation; the export outcome decides the final
+      // message (cancel can lose to a replacement already being committed).
       await api.exportCancel();
-      message = "Cancelled. The partial file is gone.";
     } catch (error) {
+      cancelling = false;
       message = String(error);
+      notify(message, { tone: "warn", ms: 6000 });
     }
-    busy = false;
-    if (timer) clearInterval(timer);
-    timer = null;
   }
+
 </script>
 
 <Modal title="Export clip" onclose={closeDialog}>
@@ -161,7 +170,7 @@
   <div class="button-row">
     <button class="btn primary" disabled={!ready || busy} onclick={() => void run()}>Export…</button>
     {#if busy}
-      <button class="btn" onclick={() => void cancel()}>Cancel</button>
+      <button class="btn" disabled={cancelling} onclick={() => void cancel()}>Cancel</button>
     {/if}
     <button class="btn ghost" onclick={closeDialog}>Close</button>
   </div>

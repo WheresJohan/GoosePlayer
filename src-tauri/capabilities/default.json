@@ -115,6 +115,7 @@
     "allow-history-resume",
     "allow-history-clear",
     "allow-history-clear-one",
+    "allow-history-clear-in-progress",
     "allow-queue-get",
     "allow-queue-set",
     "allow-queue-reorder-cmd",

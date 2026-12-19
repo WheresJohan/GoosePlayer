@@ -28,6 +28,7 @@
   import QuickSettingsDrawer from "./components/QuickSettingsDrawer.svelte";
   import HistoryPanel from "./components/HistoryPanel.svelte";
   import QueuePanel from "./components/QueuePanel.svelte";
+  import { queueStore } from "./lib/queueStore";
 import OcrOverlay from "./components/OcrOverlay.svelte";
   import SleepTimerMenu from "./components/SleepTimerMenu.svelte";
   import FolderBrowser from "./components/FolderBrowser.svelte";
@@ -657,9 +658,9 @@ import OcrOverlay from "./components/OcrOverlay.svelte";
     <div class="sheet-scrim" role="presentation" onmousedown={(event) => { if (event.target === event.currentTarget) closeDialog(); }}>
       <div class="sheet" role="dialog" aria-label="Play queue">
         <QueuePanel
-          onplay={(source) => {
+          onplay={(index) => {
             closeDialog();
-            void player.openPath(source);
+            void queueStore.play(index);
           }}
           onclose={closeDialog}
         />

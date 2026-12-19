@@ -6,6 +6,7 @@ mod browse;
 mod dlna;
 mod engine;
 mod export;
+mod file_lock;
 mod guard;
 mod history;
 mod hook;
@@ -93,12 +94,62 @@ fn get_settings(state: State<'_, Mutex<Settings>>) -> settings::Settings {
     lock(&state).clone()
 }
 
-/// H6: the page owns every setting except this one. Flipping
-/// `link_type_enabled` is the registry step in `set_link_type`'s job, so keep
-/// whatever the current state says instead of trusting the page payload.
-fn settings_with_current_link_type(mut settings: Settings, current: &Settings) -> Settings {
+/// H6/G4/J2/H7: fields that Rust's own commands write and that a stale page
+/// snapshot must never replace. The page owns the ordinary preferences; these
+/// come from the latest backend state held under the settings lock.
+fn settings_with_current_native_fields(mut settings: Settings, current: &Settings) -> Settings {
     settings.link_type_enabled = current.link_type_enabled;
+    settings.shares = current.shares.clone();
+    settings.media_servers = current.media_servers.clone();
+    settings.library_sources = current.library_sources.clone();
+    settings.library_scan_stamps = current.library_scan_stamps.clone();
+    settings.last_update_check = current.last_update_check;
+    // Shortcuts are rebound through rebind_shortcut/reset_shortcuts, not by
+    // sending an old keymap back with an ordinary preference change.
+    settings.keymap = current.keymap.clone();
     settings
+}
+
+/// Serialize a read/modify/save of settings: the mutex stays held from the
+/// clone through validation and the atomic file write, so a concurrent native
+/// change cannot land between a merge and its replacement. Callers keep this
+/// lock away from dialogs, downloads and mpv calls.
+pub(crate) fn with_settings_locked<T>(
+    path: &std::path::Path,
+    state: &Mutex<Settings>,
+    change: impl FnOnce(&mut Settings) -> Result<T, String>,
+) -> Result<(Settings, T), String> {
+    let mut guard = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let fallback = guard.clone();
+    let (next, value) = file_lock::with_file_lock(path, || {
+        // Another process may have written the shared profile since this one
+        // loaded its state. Always apply the change to the latest persisted
+        // object inside the cross-process critical section.
+        let mut next = if path.exists() {
+            settings::load_from(path)
+        } else {
+            fallback.clone()
+        };
+        let value = change(&mut next)?;
+        next.validate();
+        settings::save_to(path, &next)?;
+        Ok((next, value))
+    })?;
+    *guard = next.clone();
+    Ok((next, value))
+}
+
+fn save_settings_payload(
+    path: &std::path::Path,
+    state: &Mutex<Settings>,
+    page: Settings,
+) -> Result<Settings, String> {
+    let (saved, ()) = with_settings_locked(path, state, move |current| {
+        let merged = settings_with_current_native_fields(page, current);
+        *current = merged;
+        Ok(())
+    })?;
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -107,13 +158,7 @@ fn save_settings(
     state: State<'_, Mutex<Settings>>,
     settings: settings::Settings,
 ) -> Result<settings::Settings, String> {
-    let mut settings = settings_with_current_link_type(settings, &lock(&state));
-    settings.validate();
-    settings::save_to(&paths::settings_file(), &settings)?;
-    {
-        let mut guard = lock(&state);
-        *guard = settings.clone();
-    }
+    let settings = save_settings_payload(&paths::settings_file(), state.inner(), settings)?;
     if let Some(window) = app.get_window("main") {
         set_window_borderless(&window, settings.borderless);
         if settings.always_on_top == "always" {
@@ -136,27 +181,18 @@ fn rebind_shortcut(
     action: String,
     chord: String,
 ) -> Result<settings::Settings, String> {
-    let mut next = lock(&state).clone();
-    keys::rebind(&mut next.keymap, &action, &chord)?;
-    next.validate();
-    settings::save_to(&paths::settings_file(), &next)?;
-    {
-        let mut guard = lock(&state);
-        *guard = next.clone();
-    }
+    let (next, ()) = with_settings_locked(&paths::settings_file(), state.inner(), |next| {
+        keys::rebind(&mut next.keymap, &action, &chord)
+    })?;
     Ok(next)
 }
 
 #[tauri::command]
 fn reset_shortcuts(state: State<'_, Mutex<Settings>>) -> Result<settings::Settings, String> {
-    let mut next = lock(&state).clone();
-    next.keymap = keys::reset_keymap();
-    next.validate();
-    settings::save_to(&paths::settings_file(), &next)?;
-    {
-        let mut guard = lock(&state);
-        *guard = next.clone();
-    }
+    let (next, ()) = with_settings_locked(&paths::settings_file(), state.inner(), |next| {
+        next.keymap = keys::reset_keymap();
+        Ok(())
+    })?;
     Ok(next)
 }
 
@@ -313,11 +349,10 @@ fn add_share(
     name: String,
     path: String,
 ) -> Result<Vec<browse::Place>, String> {
-    let mut next = lock(&state).clone();
-    add_share_to(&mut next, &name, &path)?;
-    settings::save_to(&paths::settings_file(), &next)?;
-    *lock(&state) = next.clone();
-    Ok(browse::places(&next.shares, &next.media_servers))
+    let (saved, ()) = with_settings_locked(&paths::settings_file(), state.inner(), |next| {
+        add_share_to(next, &name, &path)
+    })?;
+    Ok(browse::places(&saved.shares, &saved.media_servers))
 }
 
 #[tauri::command]
@@ -325,13 +360,12 @@ fn remove_share(
     state: State<'_, Mutex<Settings>>,
     path: String,
 ) -> Result<Vec<browse::Place>, String> {
-    let mut next = lock(&state).clone();
-    next.shares
-        .retain(|share| !share.path.eq_ignore_ascii_case(path.trim()));
-    next.validate();
-    settings::save_to(&paths::settings_file(), &next)?;
-    *lock(&state) = next.clone();
-    Ok(browse::places(&next.shares, &next.media_servers))
+    let (saved, ()) = with_settings_locked(&paths::settings_file(), state.inner(), |next| {
+        next.shares
+            .retain(|share| !share.path.eq_ignore_ascii_case(path.trim()));
+        Ok(())
+    })?;
+    Ok(browse::places(&saved.shares, &saved.media_servers))
 }
 
 #[tauri::command]
@@ -340,26 +374,10 @@ fn add_server(
     name: String,
     description: String,
 ) -> Result<Vec<browse::Place>, String> {
-    let mut next = lock(&state).clone();
-    let text = description.trim();
-    if !(text.starts_with("http://") || text.starts_with("https://")) {
-        return Err("That media server has no usable address.".into());
-    }
-    if next
-        .media_servers
-        .iter()
-        .any(|server| server.description == text)
-    {
-        return Err("That media server is already in the list.".into());
-    }
-    next.media_servers.push(settings::MediaServer {
-        name: name.trim().to_string(),
-        description: text.to_string(),
-    });
-    next.validate();
-    settings::save_to(&paths::settings_file(), &next)?;
-    *lock(&state) = next.clone();
-    Ok(browse::places(&next.shares, &next.media_servers))
+    let (saved, ()) = with_settings_locked(&paths::settings_file(), state.inner(), |next| {
+        add_server_to(next, &name, &description)
+    })?;
+    Ok(browse::places(&saved.shares, &saved.media_servers))
 }
 
 #[tauri::command]
@@ -367,13 +385,32 @@ fn remove_server(
     state: State<'_, Mutex<Settings>>,
     description: String,
 ) -> Result<Vec<browse::Place>, String> {
-    let mut next = lock(&state).clone();
-    next.media_servers
-        .retain(|server| server.description != description.trim());
-    next.validate();
-    settings::save_to(&paths::settings_file(), &next)?;
-    *lock(&state) = next.clone();
-    Ok(browse::places(&next.shares, &next.media_servers))
+    let (saved, ()) = with_settings_locked(&paths::settings_file(), state.inner(), |next| {
+        next.media_servers
+            .retain(|server| server.description != description.trim());
+        Ok(())
+    })?;
+    Ok(browse::places(&saved.shares, &saved.media_servers))
+}
+
+fn add_server_to(settings: &mut Settings, name: &str, description: &str) -> Result<(), String> {
+    let text = description.trim();
+    if !(text.starts_with("http://") || text.starts_with("https://")) {
+        return Err("That media server has no usable address.".into());
+    }
+    if settings
+        .media_servers
+        .iter()
+        .any(|server| server.description == text)
+    {
+        return Err("That media server is already in the list.".into());
+    }
+    settings.media_servers.push(settings::MediaServer {
+        name: name.trim().to_string(),
+        description: text.to_string(),
+    });
+    settings.validate();
+    Ok(())
 }
 
 /// J2.5: one search for media servers, on the owner's click only. In a test
@@ -441,15 +478,190 @@ fn library_sources(state: State<'_, Mutex<Settings>>) -> Vec<String> {
 /// since the last scan". Answers now and remembers the new stamps.
 #[tauri::command]
 fn library_open_scan_due(state: State<'_, Mutex<Settings>>) -> Result<bool, String> {
-    let mut next = lock(&state).clone();
-    let (due, stamps) = library_scan::due(&next.library_scan_stamps, &next.library_sources);
-    if due {
-        next.library_scan_stamps = stamps;
-        next.validate();
-        settings::save_to(&paths::settings_file(), &next)?;
-        *lock(&state) = next;
-    }
+    // Do not claim the new stamps here: they are recorded only after a complete
+    // scan, so an incomplete scan remains due at the next open.
+    let next = lock(&state).clone();
+    let (due, _stamps) = library_scan::due(&next.library_scan_stamps, &next.library_sources);
     Ok(due)
+}
+
+/// One scan pass over the selected sources. Only a complete enumeration (no
+/// traversal errors, not capped, and the sources/stamps still unchanged) may
+/// prune rows from the library table.
+struct ScanPass {
+    scanned: usize,
+    removed: usize,
+    incomplete: bool,
+}
+
+#[derive(Clone)]
+struct ScanSnapshot {
+    sources: Vec<String>,
+    stamps: Vec<Option<String>>,
+}
+
+fn capture_scan_snapshot(settings: &Settings) -> ScanSnapshot {
+    let sources = settings.library_sources.clone();
+    let stamps = sources
+        .iter()
+        .map(|source| library_scan::folder_stamp(std::path::Path::new(source)))
+        .collect();
+    ScanSnapshot { sources, stamps }
+}
+
+/// True only when the configured source list and every captured folder stamp
+/// are still exactly what the enumeration started from.
+fn scan_snapshot_fresh(settings: &Settings, snapshot: &ScanSnapshot) -> bool {
+    if settings.library_sources != snapshot.sources {
+        return false;
+    }
+    if snapshot.sources.len() != snapshot.stamps.len() {
+        return false;
+    }
+    snapshot
+        .sources
+        .iter()
+        .zip(snapshot.stamps.iter())
+        .all(|(source, before)| {
+            library_scan::folder_stamp(std::path::Path::new(source)) == *before
+        })
+}
+
+fn read_scan_settings_fresh(
+    path: &std::path::Path,
+    fallback: &Settings,
+    snapshot: &ScanSnapshot,
+) -> bool {
+    crate::file_lock::with_file_lock(path, || {
+        let latest = if path.exists() {
+            settings::load_from(path)
+        } else {
+            fallback.clone()
+        };
+        Ok(scan_snapshot_fresh(&latest, snapshot))
+    })
+    .unwrap_or(false)
+}
+
+struct RawScan {
+    scanned: Vec<library_scan::Scanned>,
+    incomplete: bool,
+}
+
+fn scan_raw_sources(sources: &[String], limit: usize) -> RawScan {
+    let mut scanned: Vec<library_scan::Scanned> = Vec::new();
+    let mut incomplete = false;
+    for source in sources {
+        if scanned.len() >= limit {
+            incomplete = true;
+            break;
+        }
+        let room = limit - scanned.len();
+        let result = library_scan::scan_folder(std::path::Path::new(source), room);
+        if result.status.incomplete() {
+            incomplete = true;
+        }
+        scanned.extend(result.files);
+    }
+    if scanned.len() >= limit {
+        incomplete = true;
+    }
+    RawScan { scanned, incomplete }
+}
+
+fn apply_scan(
+    conn: &rusqlite::Connection,
+    raw: &RawScan,
+    fresh_before: bool,
+    mut still_fresh: impl FnMut() -> bool,
+) -> Result<ScanPass, String> {
+    let mut incomplete = raw.incomplete || !fresh_before;
+    let mut keep = std::collections::HashSet::new();
+    for file in &raw.scanned {
+        history::library_upsert(
+            conn,
+            &file.path,
+            &file.title,
+            &file.kind,
+            file.year,
+            file.size,
+            file.file_time,
+        )?;
+        keep.insert(file.path.clone());
+    }
+    let removed = if incomplete {
+        0
+    } else {
+        let (removed, fresh_after) =
+            history::library_prune_checked(conn, &keep, &mut still_fresh)?;
+        if !fresh_after {
+            incomplete = true;
+        }
+        removed
+    };
+    Ok(ScanPass {
+        scanned: raw.scanned.len(),
+        removed,
+        incomplete,
+    })
+}
+
+#[cfg(test)]
+fn scan_library_sources_with_limit(
+    conn: &rusqlite::Connection,
+    sources: &[String],
+    limit: usize,
+) -> Result<ScanPass, String> {
+    let raw = scan_raw_sources(sources, limit);
+    apply_scan(conn, &raw, true, || true)
+}
+
+#[cfg(test)]
+fn scan_library_sources(
+    conn: &rusqlite::Connection,
+    sources: &[String],
+) -> Result<ScanPass, String> {
+    scan_library_sources_with_limit(conn, sources, library_scan::SCAN_LIMIT)
+}
+
+fn append_message(message: &mut String, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if !message.is_empty() {
+        message.push(' ');
+    }
+    message.push_str(text);
+}
+
+/// Record the source stamps only after a complete, still-fresh scan. A failed,
+/// capped or stale scan clears them, leaving the next open due so the scan is
+/// retried.
+fn record_scan_stamps_after(
+    state: &Mutex<Settings>,
+    complete: bool,
+    path: &std::path::Path,
+    snapshot: Option<&ScanSnapshot>,
+) -> Result<(), String> {
+    with_settings_locked(path, state, |next| {
+        let fresh = snapshot
+            .map(|snapshot| scan_snapshot_fresh(next, snapshot))
+            .unwrap_or(true);
+        let complete = complete && fresh;
+        let (_due, stamps) = library_scan::due(&next.library_scan_stamps, &next.library_sources);
+        next.library_scan_stamps = if complete { stamps } else { Vec::new() };
+        Ok(())
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn record_scan_stamps(
+    state: &Mutex<Settings>,
+    complete: bool,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    record_scan_stamps_after(state, complete, path, None)
 }
 
 /// G4.1: Windows' folder dialog, opened from Rust; the page names no path.
@@ -469,18 +681,27 @@ async fn library_add_source(
         return Ok(library_sources_of(&lock(&state)));
     };
     let path = folder.to_string();
-    let mut next = lock(&state).clone();
-    if !next
+    let (saved, ()) = with_settings_locked(&paths::settings_file(), state.inner(), |next| {
+        add_library_source_to(next, &path)
+    })?;
+    Ok(library_sources_of(&saved))
+}
+
+fn add_library_source_to(settings: &mut Settings, path: &str) -> Result<(), String> {
+    let text = path.trim();
+    if text.is_empty() {
+        return Err("No folder was chosen.".into());
+    }
+    if settings
         .library_sources
         .iter()
-        .any(|kept| kept.eq_ignore_ascii_case(path.trim()))
+        .any(|kept| kept.eq_ignore_ascii_case(text))
     {
-        next.library_sources.push(path.trim().to_string());
+        return Ok(());
     }
-    next.validate();
-    settings::save_to(&paths::settings_file(), &next)?;
-    *lock(&state) = next.clone();
-    Ok(library_sources_of(&next))
+    settings.library_sources.push(text.to_string());
+    settings.validate();
+    Ok(())
 }
 
 #[tauri::command]
@@ -488,20 +709,27 @@ fn library_remove_source(
     state: State<'_, Mutex<Settings>>,
     path: String,
 ) -> Result<Vec<String>, String> {
-    let mut next = lock(&state).clone();
-    next.library_sources
-        .retain(|kept| !kept.eq_ignore_ascii_case(path.trim()));
-    next.validate();
-    settings::save_to(&paths::settings_file(), &next)?;
-    *lock(&state) = next.clone();
-    Ok(library_sources_of(&next))
+    let (saved, ()) = with_settings_locked(&paths::settings_file(), state.inner(), |next| {
+        next.library_sources
+            .retain(|kept| !kept.eq_ignore_ascii_case(path.trim()));
+        Ok(())
+    })?;
+    Ok(library_sources_of(&saved))
 }
 
 /// G4.1/G4.5: one scan of every source folder, then a TMDB lookup for the
 /// files without a match and a poster for each new match.
 #[tauri::command]
 async fn library_scan(state: State<'_, Mutex<Settings>>) -> Result<ScanSummary, String> {
-    let settings = lock(&state).clone();
+    let fallback_settings = lock(&state).clone();
+    let settings_path = paths::settings_file();
+    let settings = crate::file_lock::with_file_lock(&settings_path, || {
+        Ok(if settings_path.exists() {
+            settings::load_from(&settings_path)
+        } else {
+            fallback_settings.clone()
+        })
+    })?;
     let sources = settings.library_sources.clone();
     if sources.is_empty() {
         return Ok(ScanSummary {
@@ -512,41 +740,37 @@ async fn library_scan(state: State<'_, Mutex<Settings>>) -> Result<ScanSummary, 
             message: "No folder is in the library yet. Add one first.".into(),
         });
     }
+    // Capture the sources and their stamps BEFORE enumerating. A file added or
+    // a source changed during the scan makes this snapshot stale below.
+    let snapshot = capture_scan_snapshot(&settings);
+    let snapshot_for_scan = snapshot.clone();
+    let fallback_for_scan = settings.clone();
+    let settings_path_for_scan = settings_path.clone();
     let test_run = guard::is_test_run();
     let key = secrets::tmdb_load();
     let base = tmdb::base_url(test_run);
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    let (result, complete) = tauri::async_runtime::spawn_blocking(move || {
         let conn = history::open_default()?;
-        let mut scanned: Vec<library_scan::Scanned> = Vec::new();
-        for source in &sources {
-            if scanned.len() >= library_scan::SCAN_LIMIT {
-                break;
-            }
-            let room = library_scan::SCAN_LIMIT - scanned.len();
-            scanned.extend(library_scan::scan_folder(std::path::Path::new(source), room));
-        }
-        let complete = scanned.len() < library_scan::SCAN_LIMIT;
-        let mut keep = std::collections::HashSet::new();
-        for file in &scanned {
-            history::library_upsert(
-                &conn,
-                &file.path,
-                &file.title,
-                &file.kind,
-                file.year,
-                file.size,
-                file.file_time,
-            )?;
-            keep.insert(file.path.clone());
-        }
-        let removed = if complete {
-            history::library_prune(&conn, &keep)?
-        } else {
-            0
-        };
+        let raw = scan_raw_sources(&sources, library_scan::SCAN_LIMIT);
+        let fresh_before = read_scan_settings_fresh(
+            &settings_path_for_scan,
+            &fallback_for_scan,
+            &snapshot_for_scan,
+        );
+        let pass = apply_scan(&conn, &raw, fresh_before, || {
+            read_scan_settings_fresh(
+                &settings_path_for_scan,
+                &fallback_for_scan,
+                &snapshot_for_scan,
+            )
+        })?;
         let mut matched = 0usize;
         let mut posters = 0usize;
-        let mut message = String::new();
+        let mut message = if pass.incomplete {
+            "Some folders could not be read or the scan reached its limit, so nothing was removed from the library.".to_string()
+        } else {
+            String::new()
+        };
         if !key.trim().is_empty() {
             let mut limiter = tmdb::Limiter::new();
             let refresh_before = now_ms() - history::TMDB_REFRESH_MS;
@@ -554,7 +778,7 @@ async fn library_scan(state: State<'_, Mutex<Settings>>) -> Result<ScanSummary, 
                 history::library_needing_match(&conn, tmdb::CALLS_PER_SCAN as i64, refresh_before)?;
             for (id, title, kind) in waiting {
                 if limiter.exhausted() {
-                    message = tmdb::Failure::LimitReached.message();
+                    append_message(&mut message, &tmdb::Failure::LimitReached.message());
                     break;
                 }
                 match tmdb::search(&mut limiter, &base, &key, &kind, &title, None) {
@@ -575,7 +799,7 @@ async fn library_scan(state: State<'_, Mutex<Settings>>) -> Result<ScanSummary, 
                                     }
                                 }
                                 Err(error) => {
-                                    message = error;
+                                    append_message(&mut message, &error);
                                 }
                             }
                         }
@@ -584,25 +808,38 @@ async fn library_scan(state: State<'_, Mutex<Settings>>) -> Result<ScanSummary, 
                     }
                     Ok(None) => {}
                     Err(failure) => {
-                        message = failure.message();
+                        append_message(&mut message, &failure.message());
                         break;
                     }
                 }
             }
-        } else if !scanned.is_empty() {
-            message = tmdb::Failure::NoKey.message();
+        } else if pass.scanned > 0 {
+            append_message(&mut message, &tmdb::Failure::NoKey.message());
+        }
+        let fresh_final = read_scan_settings_fresh(
+            &settings_path_for_scan,
+            &fallback_for_scan,
+            &snapshot_for_scan,
+        );
+        if !fresh_final {
+            append_message(
+                &mut message,
+                "The folders changed during the scan; the library will be rescanned next time.",
+            );
         }
         // A unit test of the scan keeps its rows on this connection.
-        Ok::<ScanSummary, String>(ScanSummary {
-            scanned: scanned.len(),
+        let summary = ScanSummary {
+            scanned: pass.scanned,
             matched,
             posters,
-            removed,
+            removed: pass.removed,
             message,
-        })
+        };
+        Ok::<(ScanSummary, bool), String>((summary, !pass.incomplete && fresh_final))
     })
     .await
     .map_err(|error| format!("The scan failed: {error}"))??;
+    record_scan_stamps_after(&state, complete, &settings_path, Some(&snapshot))?;
     Ok(result)
 }
 
@@ -798,10 +1035,11 @@ async fn update_check(
         update::Decision::Ready => {}
     }
     if automatic {
-        let mut next = settings.clone();
-        next.last_update_check = now_ms();
-        settings::save_to(&paths::settings_file(), &next)?;
-        *lock(&state) = next;
+        let stamp = now_ms();
+        with_settings_locked(&paths::settings_file(), state.inner(), |next| {
+            next.last_update_check = stamp;
+            Ok(())
+        })?;
     }
 
     let found = if let Some(base) = test_base {
@@ -962,8 +1200,7 @@ fn update_install(
         .ok_or_else(|| "The download failed.".to_string())?;
     // H7.4: the same saves as "Quit" — the settings, the resume positions and
     // the window state — before the app exits for the installer.
-    let settings_now = lock(&state).clone();
-    settings::save_to(&paths::settings_file(), &settings_now)?;
+    with_settings_locked(&paths::settings_file(), state.inner(), |_next| Ok(()))?;
     engine::save_resume_now(&app);
     engine::save_window_state(&app);
     *lock(&update_state.pending) = None;
@@ -1007,20 +1244,45 @@ fn save_resume(
     path: String,
     position: f64,
     duration: f64,
+    session: Option<u64>,
 ) {
     let mut store = lock(&state);
-    if store.record(&path, position, duration) {
-        store.prune();
-        let _ = store.save();
-    }
+    let resume_path = store.path().to_path_buf();
+    let _ = crate::file_lock::with_file_lock(&resume_path, || {
+        if position <= resume::MIN_POSITION {
+            // Only the explicit Start over action, bound to its originating
+            // playback session, releases the cleared-source suppression.
+            let _ = store.restart_session(&path, session);
+            return Ok(());
+        }
+        if !store.progress_allowed_for(&path, session) {
+            return Ok(());
+        }
+        if store.record_for_session(&path, position, duration) {
+            store.prune();
+            let _ = store.save();
+        }
+        Ok(())
+    });
 }
 
 #[tauri::command]
-fn clear_resume(state: State<'_, Mutex<ResumeStore>>, path: String) {
+fn clear_resume(
+    state: State<'_, Mutex<ResumeStore>>,
+    path: String,
+    session: Option<u64>,
+) {
     let mut store = lock(&state);
-    if store.clear(&path) {
-        let _ = store.save();
-    }
+    let resume_path = store.path().to_path_buf();
+    let _ = crate::file_lock::with_file_lock(&resume_path, || {
+        // Playback completion may remove its own fallback only while the
+        // originating session is still current; deliberate history deletion
+        // continues through history_clear_one / history_clear.
+        if store.complete_session(&path, session) {
+            let _ = store.save();
+        }
+        Ok(())
+    });
 }
 
 #[tauri::command]
@@ -1280,7 +1542,8 @@ fn window_always_on_top(app: AppHandle) -> Result<bool, String> {
 
 /// Round 7: Home. Stops the engine's file so the view shows the start screen.
 #[tauri::command]
-fn close_file() {
+fn close_file(state: State<'_, Mutex<ResumeStore>>) {
+    lock(&state).end_session();
     engine::submit("stop", Vec::new());
 }
 
@@ -1511,6 +1774,10 @@ fn cancel_shutdown() -> Result<(), String> {
 fn quit_app(app: AppHandle) {
     engine::save_resume_now(&app);
     engine::save_window_state(&app);
+    {
+        let state = app.state::<Mutex<ResumeStore>>();
+        lock(&state).end_session();
+    }
     engine::arm_exit_watchdog();
     if let Some(window) = app.get_window("main") {
         let _ = window.close();
@@ -1574,20 +1841,590 @@ mod tests {
     }
 
     #[test]
-    fn save_settings_keeps_the_current_link_type_switch() {
-        let mut current = Settings::default();
-        current.link_type_enabled = false;
-        let mut payload = Settings::default();
-        payload.link_type_enabled = true;
-        payload.theme = "light".into();
-        let stored = settings_with_current_link_type(payload.clone(), &current);
-        assert!(!stored.link_type_enabled);
-        assert_eq!(stored.theme, "light", "all other fields still come from the page");
+    fn save_settings_preserves_native_fields_from_an_old_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "gp-settings-merge-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
 
-        current.link_type_enabled = true;
-        payload.link_type_enabled = false;
-        let stored = settings_with_current_link_type(payload, &current);
-        assert!(stored.link_type_enabled);
+        let mut current = Settings::default();
+        current.shares = vec![
+            settings::Share { name: "old".into(), path: r"\\OLD\Share".into() },
+            settings::Share { name: "gone".into(), path: r"\\GONE\Share".into() },
+        ];
+        current.media_servers = vec![
+            settings::MediaServer { name: "old".into(), description: "http://old.invalid/one.xml".into() },
+            settings::MediaServer { name: "gone".into(), description: "http://gone.invalid/two.xml".into() },
+        ];
+        let lib_new_dir = dir.join("lib-new");
+        std::fs::create_dir_all(&lib_new_dir).unwrap();
+        let lib_new = lib_new_dir.to_string_lossy().to_string();
+        current.library_sources = vec![r"C:\Old".into(), r"C:\Gone".into()];
+        current.library_scan_stamps = vec!["stamp-old".into()];
+        current.last_update_check = 111;
+        current.link_type_enabled = false;
+        current.theme = "dark".into();
+        current.volume = 80.0;
+        let action = current
+            .keymap
+            .iter()
+            .find(|binding| binding.editable)
+            .unwrap()
+            .action
+            .clone();
+        keys::rebind(&mut current.keymap, &action, "Ctrl+Alt+F12").unwrap();
+        let rebound_map = current.keymap.clone();
+        let state = Mutex::new(current.clone());
+        settings::save_to(&path, &current).unwrap();
+
+        // The page captured an old snapshot before any native change.
+        let mut page = current.clone();
+        page.volume = 55.0;
+        page.theme = "light".into();
+
+        // Native writers change their own fields while the page snapshot waits.
+        let (_saved, ()) = with_settings_locked(&path, &state, |next| {
+            add_share_to(next, "new", r"\\NEW\Share")?;
+            next.shares.retain(|share| share.path != r"\\OLD\Share");
+            next.shares.retain(|share| share.path != r"\\GONE\Share");
+            Ok(())
+        })
+        .unwrap();
+        let (_saved, ()) = with_settings_locked(&path, &state, |next| {
+            next.media_servers.retain(|server| server.name != "old" && server.name != "gone");
+            next.media_servers.push(settings::MediaServer {
+                name: "new".into(),
+                description: "http://new.invalid/one.xml".into(),
+            });
+            next.library_sources.retain(|source| source != r"C:\Old" && source != r"C:\Gone");
+            next.library_sources.push(lib_new.clone());
+            Ok(())
+        })
+        .unwrap();
+        record_scan_stamps(&state, true, &path).unwrap();
+        let (_saved, ()) = with_settings_locked(&path, &state, |next| {
+            next.link_type_enabled = true;
+            next.last_update_check = 222;
+            Ok(())
+        })
+        .unwrap();
+
+        let saved = save_settings_payload(&path, &state, page.clone()).unwrap();
+        assert_eq!(saved.volume, 55.0, "ordinary page preference is applied");
+        assert_eq!(saved.theme, "light");
+        assert!(saved.link_type_enabled, "link type stays with its native writer");
+        assert_eq!(
+            saved.shares,
+            vec![settings::Share { name: "new".into(), path: r"\\NEW\Share".into() }],
+            "removed shares stay removed and the added one survives"
+        );
+        assert_eq!(
+            saved.media_servers,
+            vec![settings::MediaServer { name: "new".into(), description: "http://new.invalid/one.xml".into() }]
+        );
+        assert_eq!(saved.library_sources, vec![lib_new.clone()]);
+        assert!(!saved.library_scan_stamps.is_empty(), "new scan stamps stay");
+        assert!(saved.library_scan_stamps[0].contains("lib-new"), "the new stamp is for the current source");
+        assert_eq!(saved.last_update_check, 222, "the automatic update stamp stays");
+        assert_eq!(saved.keymap, rebound_map, "the rebound shortcut stays");
+        assert_eq!(
+            update::decision(true, true, "https://example.invalid/latest.json", "key", saved.last_update_check, 222 + 1000),
+            update::Decision::TooSoon,
+            "the next startup still respects the daily check interval"
+        );
+
+        let reloaded = settings::load_from(&path);
+        assert_eq!(reloaded.volume, 55.0);
+        assert_eq!(reloaded.theme, "light");
+        assert!(reloaded.link_type_enabled);
+        assert_eq!(reloaded.shares, saved.shares);
+        assert_eq!(reloaded.media_servers, saved.media_servers);
+        assert_eq!(reloaded.library_sources, saved.library_sources);
+        assert_eq!(reloaded.library_scan_stamps, saved.library_scan_stamps);
+        assert_eq!(reloaded.last_update_check, 222);
+        assert_eq!(reloaded.keymap, rebound_map);
+        assert_eq!(state.lock().unwrap().clone(), reloaded, "in-memory state matches the file");
+
+        // Shortcuts still rebind after a stale page save, and a later page save keeps it.
+        let (_next, ()) = with_settings_locked(&path, &state, |next| {
+            keys::rebind(&mut next.keymap, &action, "Ctrl+Alt+F11")
+        })
+        .unwrap();
+        let mut newer_page = saved.clone();
+        newer_page.volume = 33.0;
+        let saved = save_settings_payload(&path, &state, newer_page).unwrap();
+        assert_eq!(
+            keys::binding(&saved.keymap, &action).unwrap().chords,
+            vec!["Ctrl+Alt+F11".to_string()]
+        );
+        assert_eq!(saved.shares.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_read_modify_save_is_serialized_against_a_native_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "gp-settings-lock-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let state = std::sync::Arc::new(Mutex::new(Settings::default()));
+        settings::save_to(&path, &state.lock().unwrap()).unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let native_state = state.clone();
+        let native_path = path.clone();
+        let native = std::thread::spawn(move || {
+            with_settings_locked(&native_path, &native_state, |next| {
+                next.library_sources.push(r"C:\Native".into());
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+        started_rx.recv().unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Settings>();
+        let page_state = state.clone();
+        let page_path = path.clone();
+        let page = std::thread::spawn(move || {
+            let mut snapshot = Settings::default();
+            snapshot.theme = "light".into();
+            let saved = save_settings_payload(&page_path, &page_state, snapshot).unwrap();
+            done_tx.send(saved).unwrap();
+        });
+        // The page save must wait for the native change to finish its save,
+        // rather than replacing the file in the middle of it.
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(150)).is_err());
+        release_tx.send(()).unwrap();
+        native.join().unwrap();
+        let saved = done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        page.join().unwrap();
+        assert_eq!(saved.library_sources, vec![r"C:\Native".to_string()]);
+        assert_eq!(saved.theme, "light");
+        let reloaded = settings::load_from(&path);
+        assert_eq!(reloaded.library_sources, vec![r"C:\Native".to_string()]);
+        assert_eq!(reloaded.theme, "light");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incomplete_scans_keep_library_rows_and_matches_until_a_complete_pass() {
+        let base = std::env::temp_dir().join(format!(
+            "gp-library-scan-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root_a = base.join("root-a");
+        let root_b = base.join("root-b");
+        std::fs::create_dir_all(root_a.join("nested")).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let a1 = root_a.join("a1 clip.mkv");
+        let a2 = root_a.join("a2 clip.mkv");
+        let a3 = root_a.join("nested").join("a3 clip.mkv");
+        let b1 = root_b.join("b1 clip.mkv");
+        std::fs::write(&a1, [1u8; 64]).unwrap();
+        std::fs::write(&a2, [2u8; 64]).unwrap();
+        std::fs::write(&a3, [3u8; 64]).unwrap();
+        std::fs::write(&b1, [4u8; 64]).unwrap();
+        let conn = history::open(&base.join("history.sqlite3")).unwrap();
+        let sources = vec![
+            root_a.to_string_lossy().to_string(),
+            root_b.to_string_lossy().to_string(),
+        ];
+        let pass = scan_library_sources(&conn, &sources).unwrap();
+        assert!(!pass.incomplete, "a clean scan is complete");
+        assert_eq!(pass.scanned, 4);
+        assert_eq!(pass.removed, 0);
+
+        let path_a1 = a1.to_string_lossy().to_string();
+        let path_a2 = a2.to_string_lossy().to_string();
+        let path_a3 = a3.to_string_lossy().to_string();
+        let path_b1 = b1.to_string_lossy().to_string();
+        let row_id = |path: &str| -> i64 {
+            let (rows, _) = history::library_rows(&conn, "", "title", 100, 0).unwrap();
+            rows.into_iter().find(|row| row.path == path).unwrap().id
+        };
+        let id_a1 = row_id(&path_a1);
+        let id_a2 = row_id(&path_a2);
+        let id_a3 = row_id(&path_a3);
+        let id_b1 = row_id(&path_b1);
+        history::library_set_match(&conn, id_a1, 4242, "matched.jpg", Some("Manual Title"), Some(1999))
+            .unwrap();
+        let matched = history::library_get(&conn, id_a1).unwrap();
+        assert_eq!(matched.tmdb_id, Some(4242));
+        assert_eq!(matched.poster, "matched.jpg");
+        let assert_matched = |conn: &rusqlite::Connection| {
+            let row = history::library_get(conn, id_a1).unwrap();
+            assert_eq!(row.id, id_a1, "the manually matched row keeps its ID");
+            assert_eq!(row.tmdb_id, Some(4242), "the matched film survives");
+            assert_eq!(row.poster, "matched.jpg", "its poster survives");
+        };
+
+        // 1. One root unavailable: nothing is pruned, every row, ID and match stays.
+        let hidden_root_b = base.join("root-b-away");
+        std::fs::rename(&root_b, &hidden_root_b).unwrap();
+        let pass = scan_library_sources(&conn, &sources).unwrap();
+        assert!(pass.incomplete);
+        assert_eq!(pass.removed, 0);
+        assert_eq!(history::library_get(&conn, id_b1).unwrap().tmdb_id, None);
+        assert_matched(&conn);
+        assert!(history::library_get(&conn, id_a2).is_some());
+        assert!(history::library_get(&conn, id_a3).is_some());
+        std::fs::rename(&hidden_root_b, &root_b).unwrap();
+
+        // 2. A nested read error below a readable root is also incomplete.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let held = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(root_a.join("nested"))
+                .unwrap();
+            let pass = scan_library_sources(&conn, &sources).unwrap();
+            assert!(pass.incomplete, "the nested folder could not be read");
+            assert_eq!(pass.removed, 0);
+            assert_eq!(history::library_get(&conn, id_a3).unwrap().id, id_a3);
+            assert_eq!(history::library_get(&conn, id_a3).unwrap().tmdb_id, None);
+            assert_matched(&conn);
+            assert_eq!(history::library_get(&conn, id_b1).unwrap().id, id_b1);
+            drop(held);
+        }
+
+        // 3. A capped scan suppresses pruning too.
+        let pass = scan_library_sources_with_limit(&conn, &sources, 1).unwrap();
+        assert!(pass.incomplete);
+        assert_eq!(pass.removed, 0);
+        assert_matched(&conn);
+        assert!(history::library_get(&conn, id_a2).is_some());
+        assert!(history::library_get(&conn, id_a3).is_some());
+        assert!(history::library_get(&conn, id_b1).is_some());
+
+        // 4. Restore access; a genuinely deleted file is pruned on a complete pass.
+        std::fs::remove_file(&a2).unwrap();
+        let pass = scan_library_sources(&conn, &sources).unwrap();
+        assert!(!pass.incomplete);
+        assert_eq!(pass.removed, 1);
+        assert!(history::library_get(&conn, id_a2).is_none(), "the deleted file leaves the table");
+        assert_matched(&conn);
+        assert_eq!(history::library_get(&conn, id_a3).unwrap().id, id_a3);
+        assert_eq!(history::library_get(&conn, id_b1).unwrap().id, id_b1);
+
+        // 5. A readable, empty root is a complete scan: its absent file is pruned.
+        std::fs::remove_file(&b1).unwrap();
+        assert!(root_b.is_dir());
+        let pass = scan_library_sources(&conn, &sources).unwrap();
+        assert!(!pass.incomplete);
+        assert_eq!(pass.removed, 1);
+        assert!(history::library_get(&conn, id_b1).is_none());
+        assert_matched(&conn);
+        assert_eq!(history::library_get(&conn, id_a3).unwrap().id, id_a3);
+
+        // The scan never modified the media files that remain.
+        assert_eq!(std::fs::read(&a1).unwrap(), vec![1u8; 64]);
+        assert_eq!(std::fs::read(&a3).unwrap(), vec![3u8; 64]);
+        assert!(!a2.exists());
+
+        // A failed scan does not mark its stamps current; a complete one does.
+        let settings_path = base.join("settings.json");
+        let mut settings = Settings::default();
+        settings.library_sources = sources.clone();
+        settings.library_scan_stamps = vec!["old stamp".into()];
+        settings::save_to(&settings_path, &settings).unwrap();
+        let state = Mutex::new(settings);
+        record_scan_stamps(&state, false, &settings_path).unwrap();
+        let reloaded = settings::load_from(&settings_path);
+        assert!(reloaded.library_scan_stamps.is_empty());
+        assert!(library_scan::due(&reloaded.library_scan_stamps, &reloaded.library_sources).0);
+        record_scan_stamps(&state, true, &settings_path).unwrap();
+        let reloaded = settings::load_from(&settings_path);
+        assert!(!reloaded.library_scan_stamps.is_empty());
+        assert!(!library_scan::due(&reloaded.library_scan_stamps, &reloaded.library_sources).0);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stale_second_window_settings_save_preserves_native_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "gp-settings-cross-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let initial = Settings::default();
+        settings::save_to(&path, &initial).unwrap();
+        let process_a = Mutex::new(initial.clone());
+        let process_b = Mutex::new(initial.clone());
+        let mut cached_b = initial.clone();
+        cached_b.volume = 36.0;
+
+        // A adds a server, a share and a library folder.
+        let (_saved, ()) = with_settings_locked(&path, &process_a, |next| {
+            add_server_to(next, "Test server", "http://example.invalid/one.xml")?;
+            add_share_to(next, "Test share", r"\\NAS\Media")?;
+            add_library_source_to(next, r"C:\Media")?;
+            Ok(())
+        })
+        .unwrap();
+
+        // B saves its stale snapshot with changed volume.
+        let saved = save_settings_payload(&path, &process_b, cached_b).unwrap();
+        assert_eq!(saved.volume, 36.0);
+        assert_eq!(saved.media_servers.len(), 1, "A's server survives B's stale save");
+        assert_eq!(saved.shares.len(), 1);
+        assert_eq!(saved.library_sources, vec![r"C:\Media".to_string()]);
+        let reloaded = settings::load_from(&path);
+        assert_eq!(reloaded.media_servers.len(), 1);
+        assert_eq!(reloaded.volume, 36.0);
+        assert_eq!(process_b.lock().unwrap().media_servers.len(), 1);
+
+        // Reverse order: B saves volume first, then A's native writer adds
+        // another server on the latest disk state.
+        let mut cached_b2 = Settings::default();
+        cached_b2.theme = "light".into();
+        let saved = save_settings_payload(&path, &process_b, cached_b2).unwrap();
+        assert_eq!(saved.theme, "light");
+        let (saved, ()) = with_settings_locked(&path, &process_a, |next| {
+            add_server_to(next, "Second", "http://example.invalid/two.xml")?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saved.media_servers.len(), 2);
+        assert_eq!(saved.theme, "light");
+        assert_eq!(settings::load_from(&path).media_servers.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_additions_stop_at_the_validated_limits() {
+        let mut settings = Settings::default();
+        for index in 1..=20 {
+            add_server_to(&mut settings, &format!("s{index}"), &format!("http://example.invalid/{index}.xml"))
+                .unwrap();
+        }
+        assert_eq!(settings.media_servers.len(), 20);
+        add_server_to(&mut settings, "s21", "http://example.invalid/21.xml").unwrap();
+        settings.validate();
+        assert_eq!(settings.media_servers.len(), 20, "the validated state keeps 20");
+        assert!(!browse::places(&settings.shares, &settings.media_servers)
+            .iter()
+            .any(|place| place.label == "s21"));
+
+        for index in 1..=20 {
+            add_share_to(&mut settings, &format!("sh{index}"), &format!(r"\\NAS\Share{index}")).unwrap();
+        }
+        assert_eq!(settings.shares.len(), 20);
+        add_share_to(&mut settings, "sh21", r"\\NAS\Share21").unwrap();
+        settings.validate();
+        assert_eq!(settings.shares.len(), 20);
+        assert!(!settings.shares.iter().any(|share| share.name == "sh21"));
+
+        let mut settings = Settings::default();
+        for index in 1..=20 {
+            add_library_source_to(&mut settings, &format!(r"C:\Library{index}")).unwrap();
+        }
+        assert_eq!(settings.library_sources.len(), 20);
+        add_library_source_to(&mut settings, r"C:\Library21").unwrap();
+        settings.validate();
+        assert_eq!(settings.library_sources.len(), 20);
+    }
+
+    #[test]
+    fn a_scan_whose_sources_change_mid_pass_is_stale_and_keeps_rows_due() {
+        let base = std::env::temp_dir().join(format!(
+            "gp-scan-stale-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let other = base.join("other");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(root.join("a clip.mkv"), b"x").unwrap();
+        std::fs::write(root.join("b clip.mkv"), b"x").unwrap();
+        let sources = vec![root.to_string_lossy().to_string()];
+        let conn = history::open(&base.join("history.sqlite3")).unwrap();
+        let pass = scan_library_sources(&conn, &sources).unwrap();
+        assert_eq!(pass.scanned, 2);
+
+        let mut settings = Settings::default();
+        settings.library_sources = sources.clone();
+        let snapshot = capture_scan_snapshot(&settings);
+        assert!(scan_snapshot_fresh(&settings, &snapshot));
+
+        // Mid-scan: B is removed (a prune would delete its row); the enumeration
+        // saw only A, and the folder stamp changed after the snapshot.
+        std::fs::remove_file(root.join("b clip.mkv")).unwrap();
+        let raw = scan_raw_sources(&sources, library_scan::SCAN_LIMIT);
+        assert_eq!(raw.scanned.len(), 1);
+        assert!(!scan_snapshot_fresh(&settings, &snapshot), "folder change is stale");
+        let pass = apply_scan(&conn, &raw, false, || true).unwrap();
+        assert!(pass.incomplete);
+        assert_eq!(pass.removed, 0, "a stale pass suppresses pruning");
+        let (rows, _) = history::library_rows(&conn, "", "title", 100, 0).unwrap();
+        assert!(rows.iter().any(|row| row.path.ends_with("b clip.mkv")), "B's row survives");
+
+        // A changed configured source list is stale too.
+        let mut changed = settings.clone();
+        changed.library_sources.push(other.to_string_lossy().to_string());
+        assert!(!scan_snapshot_fresh(&changed, &snapshot));
+
+        // A stale scan leaves the retry signal due.
+        let settings_path = base.join("settings.json");
+        settings::save_to(&settings_path, &settings).unwrap();
+        let state = Mutex::new(settings);
+        record_scan_stamps_after(&state, true, &settings_path, Some(&snapshot)).unwrap();
+        let reloaded = settings::load_from(&settings_path);
+        assert!(reloaded.library_scan_stamps.is_empty());
+        assert!(library_scan::due(&reloaded.library_scan_stamps, &reloaded.library_sources).0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn nested_changes_are_detected_and_only_configured_sources_block_pruning() {
+        let base = std::env::temp_dir().join(format!(
+            "gp-scan-nested-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("library");
+        let child = root.join("Season 1");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let keep = child.join("Keep.mkv");
+        std::fs::write(&keep, b"x").unwrap();
+        let conn = history::open(&base.join("history.sqlite3")).unwrap();
+        let sources = vec![root.to_string_lossy().to_string()];
+        let pass = scan_library_sources(&conn, &sources).unwrap();
+        assert_eq!(pass.scanned, 1);
+        let keep_path = keep.to_string_lossy().to_string();
+        let id = history::library_upsert(&conn, &keep_path, "Keep", "other", None, 1, 1).unwrap();
+        history::library_set_match(&conn, id, 999, "manual.jpg", None, None).unwrap();
+        let mut settings = Settings::default();
+        settings.library_sources = sources.clone();
+        let snapshot = capture_scan_snapshot(&settings);
+        assert!(scan_snapshot_fresh(&settings, &snapshot));
+
+        // A change one folder down (removal then restoration) changes the
+        // snapshot even when the root's own time does not move.
+        let away = base.join("temporarily-missing");
+        std::fs::rename(&keep, &away).unwrap();
+        let raw_without = scan_raw_sources(&sources, library_scan::SCAN_LIMIT);
+        assert_eq!(raw_without.scanned.len(), 0);
+        // Restore before cleanup. The snapshot must be stale and protect the row.
+        std::fs::rename(&away, &keep).unwrap();
+        assert!(!scan_snapshot_fresh(&settings, &snapshot), "a nested restoration must be detected");
+        let pass = apply_scan(&conn, &raw_without, true, || {
+            scan_snapshot_fresh(&settings, &snapshot)
+        })
+        .unwrap();
+        assert!(pass.incomplete, "a nested change marks the scan incomplete");
+        assert_eq!(pass.removed, 0);
+        let restored = history::library_get(&conn, id).expect("the matched row survives");
+        assert_eq!(restored.id, id);
+        assert_eq!(restored.tmdb_id, Some(999));
+        assert_eq!(restored.poster, "manual.jpg");
+
+        // A nested addition is a change below the root too, and makes a scan due.
+        let snapshot_add = capture_scan_snapshot(&settings);
+        let saved: Vec<String> = snapshot_add.stamps.iter().flatten().cloned().collect();
+        assert!(!library_scan::due(&saved, &sources).0, "the captured tree is current before the addition");
+        let added = child.join("Added.mkv");
+        std::fs::write(&added, b"x").unwrap();
+        assert!(!scan_snapshot_fresh(&settings, &snapshot_add), "a nested addition must be detected");
+        assert!(
+            library_scan::due(&saved, &sources).0,
+            "a nested addition makes the saved stamps due"
+        );
+
+        // A missing child directory or a removed source is uncertain and stale.
+        let snapshot_missing = capture_scan_snapshot(&settings);
+        let child_away = base.join("child-away");
+        std::fs::rename(&child, &child_away).unwrap();
+        assert!(!scan_snapshot_fresh(&settings, &snapshot_missing), "a missing nested folder is stale");
+        assert!(library_scan::due(&[], &sources).0, "a missing folder leaves a scan due");
+        std::fs::rename(&child_away, &child).unwrap();
+        let snapshot_source = capture_scan_snapshot(&settings);
+        let mut changed = settings.clone();
+        changed.library_sources.clear();
+        assert!(!scan_snapshot_fresh(&changed, &snapshot_source), "removing a source is stale");
+
+        // Stable deletion prunes even when unrelated files exist outside the
+        // configured source and excluded files sit inside it.
+        std::fs::write(&outside.join("Season 1 Keep.mkv"), b"x").unwrap();
+        std::fs::write(root.join("notes.txt"), b"x").unwrap();
+        std::fs::remove_file(&keep).unwrap();
+        let pass = scan_library_sources(&conn, &sources).unwrap();
+        assert!(!pass.incomplete, "excluded non-media and outside files are not reasons to skip");
+        assert_eq!(pass.removed, 1);
+        assert!(history::library_get(&conn, id).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_restored_matched_row_survives_a_stale_prune_and_a_genuine_delete_removes_it() {
+        let base = std::env::temp_dir().join(format!(
+            "gp-scan-restore-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("library");
+        std::fs::create_dir_all(&root).unwrap();
+        let keep = root.join("Keep.mkv");
+        std::fs::write(&keep, b"x").unwrap();
+        let conn = history::open(&base.join("history.sqlite3")).unwrap();
+        let sources = vec![root.to_string_lossy().to_string()];
+        let pass = scan_library_sources(&conn, &sources).unwrap();
+        assert_eq!(pass.scanned, 1);
+        let keep_path = keep.to_string_lossy().to_string();
+        let id = history::library_upsert(&conn, &keep_path, "Keep", "other", None, 1, 1).unwrap();
+        history::library_set_match(&conn, id, 999, "manual.jpg", None, None).unwrap();
+        assert_eq!(history::library_get(&conn, id).unwrap().tmdb_id, Some(999));
+
+        // The filesystem change arrives just after the prune commits: the
+        // reversible prune must restore the row with its ID, match and poster.
+        let raw = RawScan {
+            scanned: Vec::new(),
+            incomplete: false,
+        };
+        let mut checks = 0;
+        let pass = apply_scan(&conn, &raw, true, || {
+            checks += 1;
+            checks <= 2 // fresh before delete and before commit; stale after commit
+        })
+        .unwrap();
+        assert!(pass.incomplete, "post-commit change marks the scan incomplete");
+        assert_eq!(pass.removed, 0, "a stale prune counts as no removal");
+        let restored = history::library_get(&conn, id).expect("the row is restored");
+        assert_eq!(restored.tmdb_id, Some(999));
+        assert_eq!(restored.poster, "manual.jpg");
+
+        // A stable pass with the same absence is a genuine deletion.
+        let pass = apply_scan(&conn, &raw, true, || true).unwrap();
+        assert!(!pass.incomplete);
+        assert_eq!(pass.removed, 1);
+        assert!(history::library_get(&conn, id).is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1783,6 +2620,10 @@ pub fn run(single_instance: bool) {
                 let app = window.app_handle();
                 engine::save_resume_now(app);
                 engine::save_window_state(app);
+                {
+                    let state = app.state::<Mutex<ResumeStore>>();
+                    lock(&state).end_session();
+                }
                 engine::arm_exit_watchdog();
                 // The engine plugin holds this close back, then looks for a window
                 // with one view only. With the YouTube view there it finds none.
@@ -1880,6 +2721,7 @@ pub fn run(single_instance: bool) {
             history::history_resume,
             history::history_clear,
             history::history_clear_one,
+            history::history_clear_in_progress,
             history::queue_get,
             history::queue_set,
             history::queue_reorder_cmd,

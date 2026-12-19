@@ -30,11 +30,15 @@ export interface QueueEntry {
   source: string;
   title: string;
   position: number;
+  kind?: string;
+  duration?: number | null;
 }
 
 export interface QueueAdd {
   source: string;
   title: string;
+  kind?: string;
+  duration?: number | null;
 }
 
 export interface SaveResult {
@@ -48,8 +52,11 @@ export interface LoadResult {
 }
 
 export const historyApi = {
-  record: (record: HistoryRecord) =>
-    invoke<HistoryEntry>("history_record", { record }),
+  record: (record: HistoryRecord, session?: number) =>
+    invoke<HistoryEntry>(
+      "history_record",
+      session == null ? { record } : { record, session },
+    ),
   recent: (limit = 50) => invoke<HistoryEntry[]>("history_recent", { limit }),
   inProgress: (limit = 20) =>
     invoke<HistoryEntry[]>("history_in_progress", { limit }),
@@ -59,6 +66,7 @@ export const historyApi = {
     invoke<number | null>("history_resume", { source, enabled }),
   clear: () => invoke<void>("history_clear"),
   clearOne: (source: string) => invoke<void>("history_clear_one", { source }),
+  clearInProgress: () => invoke<number>("history_clear_in_progress"),
 };
 
 export const queueApi = {

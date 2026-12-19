@@ -96,6 +96,7 @@ fn main() {
                 "history_resume",
                 "history_clear",
                 "history_clear_one",
+                "history_clear_in_progress",
                 "queue_get",
                 "queue_set",
                 "queue_reorder_cmd",

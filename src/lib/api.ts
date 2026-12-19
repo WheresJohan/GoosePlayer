@@ -181,9 +181,13 @@ export const api = {  bootstrap: () => invoke<Bootstrap>("bootstrap"),
   updateInstall: () => invoke<void>("update_install"),
   getResume: (path: string, enabled: boolean) =>
     invoke<number | null>("get_resume", { path, enabled }),
-  saveResume: (path: string, position: number, duration: number) =>
-    invoke<void>("save_resume", { path, position, duration }),
-  clearResume: (path: string) => invoke<void>("clear_resume", { path }),
+  saveResume: (path: string, position: number, duration: number, session?: number) =>
+    invoke<void>(
+      "save_resume",
+      session == null ? { path, position, duration } : { path, position, duration, session },
+    ),
+  clearResume: (path: string, session?: number) =>
+    invoke<void>("clear_resume", session == null ? { path } : { path, session }),
   flushResume: () => invoke<void>("flush_resume"),
   closeFile: () => invoke<void>("close_file"),
   resolveLink: (url: string) => invoke<LinkResolution>("resolve_link", { url }),
@@ -281,8 +285,11 @@ export const api = {  bootstrap: () => invoke<Bootstrap>("bootstrap"),
   ytUpdate: () => invoke<YtUpdateInfo>("yt_update"),
   ytResolve: (url: string, playlist: boolean) =>
     invoke<YtResolution>("yt_resolve", { url, playlist }),
-  ytPlay: (job: string, height: number | null, start: number | null) =>
-    invoke<void>("yt_play", { job, height, start }),
+  ytPlay: (job: string, height: number | null, start: number | null, session?: number) =>
+    invoke<void>(
+      "yt_play",
+      session == null ? { job, height, start } : { job, height, start, session },
+    ),
   setLinkType: (enabled: boolean) => invoke<boolean>("set_link_type", { enabled }),
   linkTypeStatus: () => invoke<boolean>("link_type_status"),
 };

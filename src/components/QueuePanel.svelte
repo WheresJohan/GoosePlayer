@@ -8,10 +8,10 @@
    */
   import { onMount } from "svelte";
   import { queueStore } from "../lib/queueStore";
-  import type { QueueEntry } from "../lib/history";
+  import type { QueueStoreEntry } from "../lib/queueStore";
 
-  let { onplay = (source: string) => undefined, onclose = () => undefined }: {
-    onplay?: (source: string) => void;
+  let { onplay = (index: number) => undefined, onclose = () => undefined }: {
+    onplay?: (index: number) => void;
     onclose?: () => void;
   } = $props();
 
@@ -20,12 +20,16 @@
 
   // The store is a plain TS object (also used in unit tests), so the panel
   // subscribes to it instead of relying on rune reactivity.
-  let entries = $state<QueueEntry[]>([]);
+  let entries = $state<QueueStoreEntry[]>([]);
+  let currentIndex = $state(-1);
+  let error = $state("");
 
   onMount(() => {
     const stop = queueStore.subscribe((state) => {
       entries = state.entries;
       busy = state.loading;
+      currentIndex = state.currentIndex;
+      error = state.error ?? "";
     });
     void refresh();
     return stop;
@@ -35,7 +39,7 @@
     busy = true;
     await queueStore.load();
     busy = false;
-    status = queueStore.state.error ?? "";
+    status = "";
   }
 
   function onKeydown(event: KeyboardEvent, index: number) {
@@ -96,8 +100,8 @@
   {#if status}
     <p class="queue-status" role="status">{status}</p>
   {/if}
-  {#if queueStore.state.error}
-    <p class="queue-status error" role="alert">{queueStore.state.error}</p>
+  {#if error}
+    <p class="queue-status error" role="alert">{error}</p>
   {/if}
 
   <div class="button-row" role="group" aria-label="Queue actions">
@@ -121,19 +125,20 @@
         if (li) onKeydown(event, Number(li.dataset.index));
       }}
     >
-      {#each entries as entry, index (entry.id)}
+      {#each entries as entry, index (entry.uid ?? entry.id)}
         <li
-          id={`queue-item-${entry.id}`}
+          id={`queue-item-${entry.uid ?? entry.id}`}
           class="queue-item"
+          class:playing={index === currentIndex}
           draggable="true"
           role="option"
-          aria-selected={false}
+          aria-selected={index === currentIndex}
           data-index={index}
           aria-label={`Queue item ${index + 1}: ${entry.title || entry.source}. Use Alt plus Up or Down to reorder.`}
           ondragstart={(event) => onDragStart(event, index)}
           ondragover={(event) => event.preventDefault()}
           ondrop={(event) => onDrop(event, index)}
-          ondblclick={() => onplay(entry.source)}
+          ondblclick={() => onplay(index)}
         >
           <span class="queue-index" aria-hidden="true">{index + 1}</span>
           <span class="queue-title" title={entry.source}>{entry.title || entry.source}</span>
@@ -196,6 +201,10 @@
   .queue-item:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
+  }
+  .queue-item.playing {
+    border-color: var(--accent);
+    background: var(--accent-soft);
   }
   .queue-index {
     color: var(--muted);

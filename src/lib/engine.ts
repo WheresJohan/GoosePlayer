@@ -32,8 +32,15 @@ export async function getProp<T = unknown>(name: string, format: MpvFormat = "st
 }
 
 /** Rust adds the local-load guard and any start time. */
-export async function loadMedia(path: string, start: number | null = null): Promise<void> {
-  await invoke("mpv_load", { path, start });
+export async function loadMedia(
+  path: string,
+  start: number | null = null,
+  session?: number,
+): Promise<void> {
+  await invoke(
+    "mpv_load",
+    session == null ? { path, start } : { path, start, session },
+  );
 }
 
 export async function onMpvEvent(handler: (event: MpvEvent) => void): Promise<() => void> {

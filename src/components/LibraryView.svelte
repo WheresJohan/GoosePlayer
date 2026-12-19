@@ -43,7 +43,7 @@
 
   async function scanOnOpen() {
     if (!sources.length) return;
-    // The due check saves the new stamps, so finish the scan even if the view closes now.
+    // The scan records the source stamps only after a complete pass, so finish it even if the view closes now.
     const changed = await api.libraryOpenScanDue().catch(() => false);
     if (!changed) return;
     try {

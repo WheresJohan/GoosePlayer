@@ -8,6 +8,7 @@
   import { historyApi, type HistoryEntry } from "../lib/history";
   import { askOwner } from "../lib/confirm";
   import { formatTime } from "../lib/format";
+  import { player } from "../lib/player.svelte";
 
   let { onresume = (source: string, position: number) => undefined, onclose = () => undefined }: {
     onresume?: (source: string, position: number) => void;
@@ -56,6 +57,7 @@
     try {
       await historyApi.clear();
       await refresh();
+      await player.refreshHistory().catch(() => undefined);
     } catch (e) {
       error = String(e);
     }
@@ -66,6 +68,9 @@
     try {
       await historyApi.clearOne(entry.source);
       entries = entries.filter((e) => e.id !== entry.id);
+      // The shared home list drops the tile immediately, then agrees with storage.
+      player.history = player.history.filter((item) => item.source !== entry.source);
+      await player.refreshHistory().catch(() => undefined);
     } catch (e) {
       error = String(e);
     }

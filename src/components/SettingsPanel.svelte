@@ -105,13 +105,10 @@
 
   const fonts = ["Segoe UI", "Arial", "Calibri", "Cambria", "Consolas", "Georgia", "Tahoma", "Times New Roman", "Verdana"];
 
-  // P6.4: clearing the recents the home page shows. "The recents row" is
-  // exactly the list in player.history (history_in_progress), so this removes
-  // those rows one by one through the existing history_clear_one and leaves
-  // everything the row does not show — including films played to the end — in
-  // the history. No new backend surface. The confirm box is the history
-  // panel's own pattern; after the clear the home page's list is read again,
-  // so an empty row falls back to the start card.
+  // P6.4: clearing every in-progress entry with the same predicate as the
+  // home page, in one backend operation independent of its 20-row display
+  // limit. The operation also removes the matching resume entries and leaves
+  // finished films, the queue, downloaded subtitles and the library alone.
   let clearBusy = $state(false);
   async function clearRecentVideos() {
     // The dialog plugin's confirm is async: await it, and only an explicit yes
@@ -119,24 +116,20 @@
     if (!(await askOwner("Clear the recent videos on the home page? This cannot be undone."))) return;
     clearBusy = true;
     try {
-      // The row reads the 20 most recent in-progress rows; clear in rounds so
-      // more than 20 partially-watched items are emptied too.
-      for (let round = 0; round < 50; round++) {
-        const batch = [...player.history];
-        if (!batch.length) break;
-        for (const entry of batch) {
-          await historyApi.clearOne(entry.source);
-        }
-        await player.refreshHistory();
-        if (player.history.length >= batch.length) break;
+      await historyApi.clearInProgress();
+      const verified = await player.refreshHistory();
+      if (!verified) {
+        throw new Error("The recent videos were cleared, but the home list could not be verified.");
+      }
+      if (player.history.length > 0) {
+        throw new Error("Some recent videos could not be cleared.");
       }
       notify("Recent videos cleared.", { tone: "ok", ms: 2500 });
     } catch (problem) {
       notify(String(problem), { tone: "warn" });
-    } finally {
-      // Whether the loop finished or a call failed, the row is read again so
-      // it never shows a tile whose row is gone.
+      // A failed call still refreshes the row so it shows the true state.
       await player.refreshHistory().catch(() => undefined);
+    } finally {
       clearBusy = false;
     }
   }

@@ -6,21 +6,27 @@ import { DEFAULT_SETTINGS } from "../lib/types";
 // page's own list is read again. A row the row does not show (a film played to
 // the end) is not touched.
 
-const { clearOne, clear, refreshHistory, notify, history } = vi.hoisted(() => ({
-  clearOne: vi.fn(),
-  clear: vi.fn(),
-  refreshHistory: vi.fn(),
-  notify: vi.fn(),
-  history: [
+const { clearOne, clear, clearInProgress, refreshHistory, notify, history, initial } = vi.hoisted(() => {
+  const initial = [
     { id: 1, source: "c:\\proof\\clip 1.mkv", title: "Proof clip 1", kind: "file", position: 31, duration: 100, updated: 1 },
     { id: 2, source: "c:\\proof\\clip 2.mkv", title: "Proof clip 2", kind: "file", position: 32, duration: 100, updated: 2 },
-  ],
-}));
+  ];
+  return {
+    clearOne: vi.fn(),
+    clear: vi.fn(),
+    clearInProgress: vi.fn(),
+    refreshHistory: vi.fn(),
+    notify: vi.fn(),
+    history: [...initial],
+    initial,
+  };
+});
 
 vi.mock("../lib/history", () => ({
   historyApi: {
     clear: () => clear(),
     clearOne: (source: string) => clearOne(source),
+    clearInProgress: () => clearInProgress(),
     recent: vi.fn(async () => []),
     inProgress: vi.fn(async () => []),
   },
@@ -45,7 +51,7 @@ vi.mock("../lib/player.svelte", () => {
   const player = new Proxy(
     {
       settings: structuredClone(DEFAULT_SETTINGS),
-      history: [...history],
+      history,
       picture: { aspect: "auto", crop: "no" },
       queue: [],
       queueIndex: 0,
@@ -123,8 +129,11 @@ describe("Clear recent videos", () => {
   beforeEach(() => {
     clearOne.mockClear();
     clear.mockClear();
-    refreshHistory.mockClear();
+    clearInProgress.mockClear();
+    refreshHistory.mockReset();
+    refreshHistory.mockResolvedValue(true);
     notify.mockClear();
+    history.splice(0, history.length, ...initial.map((entry) => ({ ...entry })));
   });
 
   it("asks first, and does nothing when the confirm is declined", async () => {
@@ -137,6 +146,7 @@ describe("Clear recent videos", () => {
       "Clear the recent videos on the home page? This cannot be undone.",
     );
     expect(clearOne).not.toHaveBeenCalled();
+    expect(clearInProgress).not.toHaveBeenCalled();
     expect(clear).not.toHaveBeenCalled();
     unmount();
     vi.unstubAllGlobals();
@@ -153,6 +163,7 @@ describe("Clear recent videos", () => {
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(confirm).toHaveBeenCalledTimes(1);
     expect(clearOne).not.toHaveBeenCalled();
+    expect(clearInProgress).not.toHaveBeenCalled();
     expect(refreshHistory).not.toHaveBeenCalled();
     unmount();
     vi.unstubAllGlobals();
@@ -177,21 +188,50 @@ describe("Clear recent videos", () => {
     vi.unstubAllGlobals();
   });
 
-  it("clears exactly the tiles the row shows, then reads the list again", async () => {
+  it("clears every in-progress row with one backend call, then reads the list again", async () => {
     const confirm = vi.fn(async () => true);
     vi.stubGlobal("confirm", confirm);
-    clearOne.mockResolvedValue(undefined);
-    refreshHistory.mockResolvedValue(undefined);
+    clearInProgress.mockImplementation(async () => {
+      history.splice(0, history.length);
+      return 2;
+    });
+    refreshHistory.mockResolvedValue(true);
     const { getByText, unmount } = render(SettingsPanel);
     getByText("Clear recent videos").click();
     await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(clearOne).toHaveBeenCalledTimes(2);
-    expect(clearOne).toHaveBeenCalledWith(history[0].source);
-    expect(clearOne).toHaveBeenCalledWith(history[1].source);
+    expect(clearInProgress).toHaveBeenCalledTimes(1);
+    expect(clearOne).not.toHaveBeenCalled();
     expect(clear).not.toHaveBeenCalled();
-    // Once inside the loop and once in the finally, so a failure still reads
-    // the row again.
-    expect(refreshHistory).toHaveBeenCalledTimes(2);
+    expect(refreshHistory).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith("Recent videos cleared.", { tone: "ok", ms: 2500 });
+    unmount();
+    vi.unstubAllGlobals();
+  });
+
+  it("shows the storage error and announces no success when the clear fails", async () => {
+    vi.stubGlobal("confirm", vi.fn(async () => true));
+    clearInProgress.mockRejectedValue(new Error("disk full"));
+    refreshHistory.mockResolvedValue(true);
+    const { getByText, unmount } = render(SettingsPanel);
+    getByText("Clear recent videos").click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(clearInProgress).toHaveBeenCalledTimes(1);
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("disk full"), { tone: "warn" });
+    expect(notify).not.toHaveBeenCalledWith("Recent videos cleared.", expect.anything());
+    expect(refreshHistory).toHaveBeenCalledTimes(1);
+    unmount();
+    vi.unstubAllGlobals();
+  });
+
+  it("does not claim success when an in-progress row still remains after the clear", async () => {
+    vi.stubGlobal("confirm", vi.fn(async () => true));
+    clearInProgress.mockResolvedValue(1);
+    refreshHistory.mockResolvedValue(true);
+    const { getByText, unmount } = render(SettingsPanel);
+    getByText("Clear recent videos").click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining("could not be cleared"), { tone: "warn" });
+    expect(notify).not.toHaveBeenCalledWith("Recent videos cleared.", expect.anything());
     unmount();
     vi.unstubAllGlobals();
   });

@@ -529,16 +529,9 @@ pub fn save_resume_now(app: &AppHandle) {
     let (Some(position), Some(duration)) = (read_number(app, "time-pos"), read_number(app, "duration")) else {
         return;
     };
-    let state = app.state::<Mutex<ResumeStore>>();
-    let mut store = lock(&state);
-    if store.record(&path, position, duration) {
-        store.prune();
-        let _ = store.save();
-    }
-    drop(store);
     // H4.1: the start-screen tile reads the history row, which the page only
-    // writes every 5 s. Write it here too, so a close after a few seconds
-    // leaves the tile showing the position the resume entry already has.
+    // writes every 5 s. Read the title before taking the resume lock, so no
+    // mpv call runs under it.
     let title = app
         .mpv()
         .get_property("media-title".to_string(), "string".to_string(), "main")
@@ -552,17 +545,37 @@ pub fn save_resume_now(app: &AppHandle) {
                 .and_then(|value| value.as_str().map(|s| s.to_string()))
         })
         .unwrap_or_else(|| "GoosePlayer".into());
-    if let Ok(conn) = crate::history::open_default() {
-        let _ = crate::history::init_schema(&conn);
-        let record = crate::history::HistoryRecord {
-            source: path.clone(),
-            title,
-            kind: "file".into(),
-            position,
-            duration,
-        };
-        let _ = crate::history::record(&conn, &record);
-    }
+    let state = app.state::<Mutex<ResumeStore>>();
+    let mut store = lock(&state);
+    let resume_path = store.path().to_path_buf();
+    // Coordinate deletion and progress writes across processes for this
+    // profile. The outer file lock is held through both the resume save and
+    // the history row write; a clear takes the same lock. A session that
+    // started before the clear is rejected by its generation instead of
+    // merely being ordered after the delete.
+    let _ = crate::file_lock::with_file_lock(&resume_path, || {
+        // Automatic saves, timers and exit must never imply an intentional
+        // restart. Only the explicit Start over command may release suppression.
+        if !store.progress_allowed(&path) {
+            return Ok(());
+        }
+        if store.record_for_session(&path, position, duration) {
+            store.prune();
+            let _ = store.save();
+        }
+        if let Ok(conn) = crate::history::open_default() {
+            let _ = crate::history::init_schema(&conn);
+            let record = crate::history::HistoryRecord {
+                source: path.clone(),
+                title,
+                kind: "file".into(),
+                position,
+                duration,
+            };
+            let _ = crate::history::record(&conn, &record);
+        }
+        Ok(())
+    });
 }
 
 pub fn load_window_state() -> WindowState {

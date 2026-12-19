@@ -23,11 +23,19 @@
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::resume::ResumeStore;
+use tauri_plugin_libmpv::MpvExt;
+
+/// The one in-progress predicate shared by the home list and the clears.
+const IN_PROGRESS_WHERE: &str =
+    "position > 0 AND duration > 0 AND position < duration * ?1";
 
 /// Schema version. Bump when the DDL below changes; `init_schema` migrates.
 /// v2 (H3) adds the video library's `library` table; v3 adds the TMDB fetch
 /// time, so a match older than TMDB's six-month cache limit is asked again.
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// The last slice of an item that counts as finished, as a fraction of its
 /// duration. A fixed number of seconds would mark a short clip (say 20 s) as
@@ -67,14 +75,20 @@ pub struct QueueEntry {
     pub source: String,
     pub title: String,
     pub position: i64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub duration: Option<f64>,
 }
 
 /// Input for adding a queue entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct QueueAdd {
     pub source: String,
     pub title: String,
+    pub kind: String,
+    pub duration: Option<f64>,
 }
 
 /// Response from a playlist save.
@@ -165,7 +179,9 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             source TEXT NOT NULL,
             title TEXT NOT NULL,
-            position INTEGER NOT NULL
+            position INTEGER NOT NULL,
+            kind TEXT NOT NULL DEFAULT '',
+            duration REAL
         );
         CREATE INDEX IF NOT EXISTS idx_queue_position ON queue(position);
         CREATE TABLE IF NOT EXISTS schema_meta (
@@ -244,6 +260,26 @@ fn migrate(conn: &Connection, from: i32, to: i32) -> Result<(), String> {
                 [],
             )
             .map_err(|e| format!("Could not add the TMDB fetch time: {e}"))?;
+        }
+    }
+    if from < 4 && to >= 4 {
+        // v4: queue entries keep playback kind/duration so a cold load can
+        // reconstruct helper-backed entries. Older rows read as empty/None.
+        for (name, ddl) in [
+            ("kind", "ALTER TABLE queue ADD COLUMN kind TEXT NOT NULL DEFAULT ''"),
+            ("duration", "ALTER TABLE queue ADD COLUMN duration REAL"),
+        ] {
+            let has_column: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('queue') WHERE name = ?1",
+                    params![name],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("Could not read the queue columns: {e}"))?;
+            if has_column == 0 {
+                tx.execute(ddl, [])
+                    .map_err(|e| format!("Could not add the queue column {name}: {e}"))?;
+            }
         }
     }
     tx.execute(
@@ -353,12 +389,12 @@ pub fn recent(conn: &Connection, limit: i64) -> Result<Vec<HistoryEntry>, String
 /// finished. Ordered by most recently played.
 pub fn in_progress(conn: &Connection, limit: i64) -> Result<Vec<HistoryEntry>, String> {
     let mut stmt = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT id, source, title, kind, position, duration, updated
              FROM history
-             WHERE position > 0 AND duration > 0 AND position < duration * ?1
-             ORDER BY updated DESC LIMIT ?2",
-        )
+             WHERE {IN_PROGRESS_WHERE}
+             ORDER BY updated DESC LIMIT ?2"
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![1.0 - END_FRACTION, limit.max(1)], entry_from_row)
@@ -405,6 +441,87 @@ pub fn clear_source(conn: &Connection, source: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Delete every in-progress history row using the same predicate as the home
+/// list, without its 20-row display limit, and return the removed sources so
+/// their resume entries can be cleared too.
+pub fn clear_in_progress(conn: &Connection) -> Result<Vec<String>, String> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let sources: Vec<String> = {
+        let mut stmt = tx
+            .prepare(&format!(
+                "SELECT source FROM history WHERE {IN_PROGRESS_WHERE} ORDER BY updated DESC"
+            ))
+            .map_err(|e| format!("Could not list the recent videos: {e}"))?;
+        let rows = stmt
+            .query_map(params![1.0 - END_FRACTION], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("Could not list the recent videos: {e}"))?;
+        let mut listed = Vec::new();
+        for row in rows {
+            listed.push(row.map_err(|e| format!("Could not list the recent videos: {e}"))?);
+        }
+        listed
+    };
+    tx.execute(
+        &format!("DELETE FROM history WHERE {IN_PROGRESS_WHERE}"),
+        params![1.0 - END_FRACTION],
+    )
+    .map_err(|e| format!("Could not clear the recent videos: {e}"))?;
+    tx.commit().map_err(|e| format!("Could not clear the recent videos: {e}"))?;
+    Ok(sources)
+}
+
+fn save_resume_store(store: &mut ResumeStore) -> Result<(), String> {
+    store
+        .save()
+        .map_err(|error| format!("Could not save the resume positions: {error}"))
+}
+
+/// Remove one normalized source from history and the resume store together.
+pub fn clear_source_with_resume(
+    conn: &Connection,
+    store: &mut ResumeStore,
+    source: &str,
+) -> Result<(), String> {
+    clear_source(conn, source)?;
+    store.clear(source);
+    save_resume_store(store)
+}
+
+/// Remove the selected in-progress history rows and their resume entries.
+pub fn clear_in_progress_with_resume(
+    conn: &Connection,
+    store: &mut ResumeStore,
+) -> Result<usize, String> {
+    let sources = clear_in_progress(conn)?;
+    for source in &sources {
+        store.clear(source);
+    }
+    save_resume_store(store)?;
+    Ok(sources.len())
+}
+
+/// Remove all history rows and every resume entry, legacy-only entries included.
+#[allow(dead_code)]
+pub fn clear_all_with_resume(conn: &Connection, store: &mut ResumeStore) -> Result<(), String> {
+    clear_all_with_resume_active(conn, store, None)
+}
+
+/// Bulk clear with the currently playing source (if any) blocked in this
+/// process too. The profile-wide generation invalidates every old session
+/// across processes without persisting any deleted source name.
+pub fn clear_all_with_resume_active(
+    conn: &Connection,
+    store: &mut ResumeStore,
+    active: Option<&str>,
+) -> Result<(), String> {
+    clear(conn)?;
+    store.clear_all();
+    if let Some(path) = active {
+        store.suppress_active(path);
+    }
+    save_resume_store(store)
+}
+
 // ---------------------------------------------------------------------------
 // Queue persistence
 // ---------------------------------------------------------------------------
@@ -415,6 +532,8 @@ fn queue_from_row(row: &Row<'_>) -> Result<QueueEntry, rusqlite::Error> {
         source: row.get("source")?,
         title: row.get("title")?,
         position: row.get("position")?,
+        kind: row.get::<_, Option<String>>("kind")?.unwrap_or_default(),
+        duration: row.get("duration")?,
     })
 }
 
@@ -428,8 +547,8 @@ pub fn queue_replace(conn: &Connection, items: &[QueueAdd]) -> Result<Vec<QueueE
             continue;
         }
         tx.execute(
-            "INSERT INTO queue(source, title, position) VALUES(?1, ?2, ?3)",
-            params![item.source.trim(), item.title, index as i64],
+            "INSERT INTO queue(source, title, position, kind, duration) VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![item.source.trim(), item.title, index as i64, item.kind, item.duration],
         )
         .map_err(|e| e.to_string())?;
     }
@@ -440,7 +559,7 @@ pub fn queue_replace(conn: &Connection, items: &[QueueAdd]) -> Result<Vec<QueueE
 /// Read the queue in saved order.
 pub fn queue_list(conn: &Connection) -> Result<Vec<QueueEntry>, String> {
     let mut stmt = conn
-        .prepare("SELECT id, source, title, position FROM queue ORDER BY position, id")
+        .prepare("SELECT id, source, title, position, kind, duration FROM queue ORDER BY position, id")
         .map_err(|e| e.to_string())?;
     let rows = stmt.query_map([], queue_from_row).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
@@ -460,7 +579,12 @@ pub fn queue_reorder(conn: &Connection, from: usize, to: usize) -> Result<Vec<Qu
     items.insert(to, item);
     let adds: Vec<QueueAdd> = items
         .into_iter()
-        .map(|e| QueueAdd { source: e.source, title: e.title })
+        .map(|e| QueueAdd {
+            source: e.source,
+            title: e.title,
+            kind: e.kind,
+            duration: e.duration,
+        })
         .collect();
     queue_replace(conn, &adds)
 }
@@ -566,7 +690,7 @@ pub fn load_playlist(conn: &Connection, path: &Path, natural: bool) -> Result<Lo
     }
     let adds: Vec<QueueAdd> = entries
         .into_iter()
-        .map(|(source, title)| QueueAdd { source, title })
+        .map(|(source, title)| QueueAdd { source, title, ..Default::default() })
         .collect();
     let saved = queue_replace(conn, &adds)?;
     Ok(LoadResult { count: saved.len(), entries: saved })
@@ -586,11 +710,44 @@ fn logged<T>(name: &str, result: Result<T, String>) -> Result<T, String> {
     result
 }
 
+/// Record a page progress callback only if this process's playback session
+/// is not older than the source's latest clear generation.
+#[allow(dead_code)]
+pub fn record_for_page(
+    conn: &Connection,
+    store: &ResumeStore,
+    record: &HistoryRecord,
+) -> Result<HistoryEntry, String> {
+    record_for_page_session(conn, store, record, None)
+}
+
+pub fn record_for_page_session(
+    conn: &Connection,
+    store: &ResumeStore,
+    record: &HistoryRecord,
+    session: Option<u64>,
+) -> Result<HistoryEntry, String> {
+    if !store.progress_allowed_for(&record.source, session) {
+        return Err("The progress for this item was cleared.".into());
+    }
+    self::record(conn, record)
+}
+
 #[tauri::command]
-pub fn history_record(record: HistoryRecord) -> Result<HistoryEntry, String> {
+pub fn history_record(
+    record: HistoryRecord,
+    session: Option<u64>,
+    resume: tauri::State<'_, Mutex<ResumeStore>>,
+) -> Result<HistoryEntry, String> {
     logged(
         "history_record",
-        open_default().and_then(|conn| self::record(&conn, &record)),
+        with_locked_resume_store(&resume, |store| {
+            // The progress file lock serializes this write against clears in
+            // every process; the session generation and originating page
+            // session reject old callbacks.
+            let conn = open_default()?;
+            record_for_page_session(&conn, store, &record, session)
+        }),
     )
 }
 
@@ -629,19 +786,71 @@ pub fn history_resume(source: String, enabled: bool) -> Option<f64> {
     }
 }
 
+fn with_locked_resume_store<T>(
+    state: &tauri::State<'_, Mutex<ResumeStore>>,
+    action: impl FnOnce(&mut ResumeStore) -> Result<T, String>,
+) -> Result<T, String> {
+    let mut store = state
+        .inner()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = store.path().to_path_buf();
+    crate::file_lock::with_file_lock(&path, || action(&mut store))
+}
+
+fn playing_source(app: &tauri::AppHandle) -> Option<String> {
+    app.mpv()
+        .get_property("path".to_string(), "string".to_string(), "main")
+        .ok()
+        .and_then(|value| value.as_str().map(|text| text.to_string()))
+        .filter(|text| !text.is_empty())
+}
+
 #[tauri::command]
-pub fn history_clear() -> Result<(), String> {
+pub fn history_clear(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, Mutex<ResumeStore>>,
+) -> Result<(), String> {
     logged(
         "history_clear",
-        open_default().and_then(|conn| clear(&conn).map(|_| ())),
+        (|| {
+            let active = playing_source(&app);
+            with_locked_resume_store(&state, |store| {
+                let conn = open_default()?;
+                clear_all_with_resume_active(&conn, store, active.as_deref())
+            })
+        })(),
     )
 }
 
 #[tauri::command]
-pub fn history_clear_one(source: String) -> Result<(), String> {
+pub fn history_clear_one(
+    source: String,
+    state: tauri::State<'_, Mutex<ResumeStore>>,
+) -> Result<(), String> {
     logged(
         "history_clear_one",
-        open_default().and_then(|conn| clear_source(&conn, &source)),
+        (|| {
+            with_locked_resume_store(&state, |store| {
+                let conn = open_default()?;
+                clear_source_with_resume(&conn, store, &source)
+            })
+        })(),
+    )
+}
+
+#[tauri::command]
+pub fn history_clear_in_progress(
+    state: tauri::State<'_, Mutex<ResumeStore>>,
+) -> Result<usize, String> {
+    logged(
+        "history_clear_in_progress",
+        (|| {
+            with_locked_resume_store(&state, |store| {
+                let conn = open_default()?;
+                clear_in_progress_with_resume(&conn, store)
+            })
+        })(),
     )
 }
 
@@ -921,25 +1130,118 @@ pub fn library_rows(
     Ok((rows.flatten().collect(), total))
 }
 
-/// G4.2: a file that is gone at the next scan leaves the table.
-pub fn library_prune(conn: &Connection, keep: &std::collections::HashSet<String>) -> Result<usize, String> {
-    let mut statement = conn
-        .prepare("SELECT id, path FROM library")
-        .map_err(|error| error.to_string())?;
-    let rows = statement
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
-        .map_err(|error| error.to_string())?;
-    let mut gone: Vec<i64> = Vec::new();
-    for row in rows.flatten() {
-        if !keep.contains(&row.1) {
-            gone.push(row.0);
+#[derive(Clone)]
+struct PrunedLibraryRow {
+    id: i64,
+    path: String,
+    title: String,
+    kind: String,
+    year: Option<i64>,
+    tmdb_id: Option<i64>,
+    poster: String,
+    size: i64,
+    file_time: i64,
+    added: i64,
+    tmdb_fetched_at: i64,
+}
+
+/// G4.2: a file that is gone at the next scan leaves the table. The prune is
+/// reversible and revalidates the scan freshness before commit and again after
+/// commit; if the folders or sources changed, every removed row is restored
+/// with its original ID, match and poster and the caller gets `fresh = false`.
+pub fn library_prune_checked(
+    conn: &Connection,
+    keep: &std::collections::HashSet<String>,
+    mut still_fresh: impl FnMut() -> bool,
+) -> Result<(usize, bool), String> {
+    let tx = conn.unchecked_transaction().map_err(|error| error.to_string())?;
+    let gone: Vec<PrunedLibraryRow> = {
+        let mut statement = tx
+            .prepare(
+                "SELECT id, path, title, kind, year, tmdb_id, poster, size, file_time, added, tmdb_fetched_at
+                 FROM library",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(PrunedLibraryRow {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    title: row.get(2)?,
+                    kind: row.get(3)?,
+                    year: row.get(4)?,
+                    tmdb_id: row.get(5)?,
+                    poster: row.get(6)?,
+                    size: row.get(7)?,
+                    file_time: row.get(8)?,
+                    added: row.get(9)?,
+                    tmdb_fetched_at: row.get(10)?,
+                })
+            })
+            .map_err(|error| error.to_string())?;
+        let mut listed = Vec::new();
+        for row in rows {
+            let row = row.map_err(|error| error.to_string())?;
+            if !keep.contains(&row.path) {
+                listed.push(row);
+            }
         }
+        listed
+    };
+    if gone.is_empty() {
+        let fresh = still_fresh();
+        drop(tx);
+        return Ok((0, fresh));
     }
-    for id in &gone {
-        conn.execute("DELETE FROM library WHERE id = ?1", params![id])
+    if !still_fresh() {
+        tx.rollback().map_err(|error| error.to_string())?;
+        return Ok((0, false));
+    }
+    for row in &gone {
+        tx.execute("DELETE FROM library WHERE id = ?1", params![row.id])
             .map_err(|error| error.to_string())?;
     }
-    Ok(gone.len())
+    if !still_fresh() {
+        tx.rollback().map_err(|error| error.to_string())?;
+        return Ok((0, false));
+    }
+    tx.commit().map_err(|error| error.to_string())?;
+    if !still_fresh() {
+        // The folders/sources changed just after commit; put every deleted
+        // row back exactly as it was (same ID, TMDB match and poster).
+        let restore = conn.unchecked_transaction().map_err(|error| error.to_string())?;
+        for row in &gone {
+            restore
+                .execute(
+                    "INSERT OR REPLACE INTO library
+                     (id, path, title, kind, year, tmdb_id, poster, size, file_time, added, tmdb_fetched_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                    params![
+                        row.id,
+                        row.path,
+                        row.title,
+                        row.kind,
+                        row.year,
+                        row.tmdb_id,
+                        row.poster,
+                        row.size,
+                        row.file_time,
+                        row.added,
+                        row.tmdb_fetched_at
+                    ],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        restore.commit().map_err(|error| error.to_string())?;
+        return Ok((0, false));
+    }
+    Ok((gone.len(), true))
+}
+
+/// G4.2: a file that is gone at the next scan leaves the table.
+#[allow(dead_code)]
+pub fn library_prune(conn: &Connection, keep: &std::collections::HashSet<String>) -> Result<usize, String> {
+    library_prune_checked(conn, keep, || true).map(|(removed, _)| removed)
 }
 
 #[cfg(test)]
@@ -1012,7 +1314,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION, "the schema version is bumped");
-        assert_eq!(version, 3, "the version is bumped to the TMDB fetch time");
+        assert_eq!(version, 4, "the version is bumped to persist queue playback info");
         let title: String = conn
             .query_row("SELECT title FROM history WHERE source_key = ?1", ["c:\\clips\\a.mkv"], |row| row.get(0))
             .unwrap();
@@ -1126,9 +1428,9 @@ mod tests {
         queue_replace(
             &conn,
             &[
-                QueueAdd { source: "a".into(), title: "A".into() },
-                QueueAdd { source: "b".into(), title: "B".into() },
-                QueueAdd { source: "c".into(), title: "C".into() },
+                QueueAdd { source: "a".into(), title: "A".into(), ..Default::default() },
+                QueueAdd { source: "b".into(), title: "B".into(), ..Default::default() },
+                QueueAdd { source: "c".into(), title: "C".into(), ..Default::default() },
             ],
         )
         .unwrap();
@@ -1145,9 +1447,9 @@ mod tests {
         queue_replace(
             &conn,
             &[
-                QueueAdd { source: "ep10.mp4".into(), title: "Episode 10".into() },
-                QueueAdd { source: "ep2.mp4".into(), title: "Episode 2".into() },
-                QueueAdd { source: "ep1.mp4".into(), title: "Episode 1".into() },
+                QueueAdd { source: "ep10.mp4".into(), title: "Episode 10".into(), ..Default::default() },
+                QueueAdd { source: "ep2.mp4".into(), title: "Episode 2".into(), ..Default::default() },
+                QueueAdd { source: "ep1.mp4".into(), title: "Episode 1".into(), ..Default::default() },
             ],
         )
         .unwrap();
@@ -1253,6 +1555,494 @@ mod tests {
         drop(b);
         drop(a);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    fn resume_seed(path: &Path, entries: &[(&str, f64)]) {
+        let mut text = String::from("{\"entries\":{");
+        for (index, (key, position)) in entries.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            let escaped = key.replace('\\', "\\\\");
+            text.push_str(&format!(
+                "\"{escaped}\":{{\"position\":{position},\"duration\":100.0,\"updated\":{}}}",
+                index + 1
+            ));
+        }
+        text.push_str("}}");
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn clearing_one_source_clears_history_and_resume_and_leaves_other_records() {
+        let (conn, dir) = temp_conn();
+        let a = record(&conn, &rec(r"C:\Media\A.mkv", "A", 45.0, 100.0)).unwrap();
+        let _b = record(&conn, &rec(r"C:\Media\B.mkv", "B", 30.0, 100.0)).unwrap();
+        let film = record(&conn, &rec(r"C:\Media\Film.mkv", "Finished film", 99.0, 100.0)).unwrap();
+        queue_replace(
+            &conn,
+            &[QueueAdd { source: r"C:\Queue\one.mkv".into(), title: "Queue one".into(), ..Default::default() }],
+        )
+        .unwrap();
+        let library_id = library_upsert(&conn, r"C:\Library\one.mkv", "Library one", "film", Some(2001), 10, 1).unwrap();
+        conn.execute(
+            "INSERT INTO subs(source_key, video, path, language) VALUES (?1, ?2, ?3, ?4)",
+            params!["c:\\media\\a.mkv", r"C:\Media\A.mkv", r"C:\Subs\a.srt", "en"],
+        )
+        .unwrap();
+
+        let resume_path = dir.join("resume.json");
+        resume_seed(
+            &resume_path,
+            &[
+                ("C:/Media/A.MKV", 45.0),
+                (r"C:\Media\B.mkv", 30.0),
+                (r"C:\Legacy\Only.mkv", 20.0),
+            ],
+        );
+        let mut store = ResumeStore::load(resume_path.clone());
+        assert_eq!(store.point_for(r"C:\Media\A.mkv"), Some(45.0));
+
+        clear_source_with_resume(&conn, &mut store, "c:/media/a.MKV").unwrap();
+        assert!(recent(&conn, 10).unwrap().iter().all(|entry| entry.id != a.id));
+        assert!(recent(&conn, 10).unwrap().iter().any(|entry| entry.source == r"C:\Media\B.mkv"));
+        assert!(recent(&conn, 10).unwrap().iter().any(|entry| entry.id == film.id));
+        assert_eq!(store.point_for(r"C:\Media\A.mkv"), None);
+        assert_eq!(store.point_for(r"C:\Media\B.mkv"), Some(30.0));
+        assert_eq!(store.point_for(r"C:\Legacy\Only.mkv"), Some(20.0));
+
+        // Reopening A after a restart finds no resume point; B and legacy still resume.
+        let reloaded = ResumeStore::load(resume_path.clone());
+        assert_eq!(reloaded.point_for(r"C:\Media\A.mkv"), None);
+        assert_eq!(reloaded.point_for(r"C:\Media\B.mkv"), Some(30.0));
+        assert_eq!(reloaded.point_for(r"C:\Legacy\Only.mkv"), Some(20.0));
+        assert_eq!(history_resume_backend_free(&conn, r"C:\Media\A.mkv"), None);
+        assert_eq!(history_resume_backend_free(&conn, r"C:\Media\B.mkv"), Some(30.0));
+
+        // Queue, library and downloaded subtitle records are untouched.
+        assert_eq!(queue_list(&conn).unwrap().len(), 1);
+        assert_eq!(library_get(&conn, library_id).unwrap().title, "Library one");
+        let subs: i64 = conn.query_row("SELECT COUNT(*) FROM subs", [], |row| row.get(0)).unwrap();
+        assert_eq!(subs, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn history_resume_backend_free(conn: &Connection, source: &str) -> Option<f64> {
+        resume_position(conn, source, true)
+    }
+
+    #[test]
+    fn case_sensitive_url_rows_do_not_clear_each_other() {
+        let (conn, dir) = temp_conn();
+        let resume_path = dir.join("resume.json");
+        let mut store = ResumeStore::load(resume_path);
+        let upper = "http://127.0.0.1:9/B.mkv?item=Same";
+        let lower = "http://127.0.0.1:9/b.mkv?item=Same";
+        store.begin_session(upper);
+        store.begin_session(lower);
+        let page = |source: &str, position: f64| HistoryRecord {
+            source: source.to_string(),
+            title: "URL".into(),
+            kind: "url".into(),
+            position,
+            duration: 75.0,
+        };
+        assert_eq!(record_for_page(&conn, &store, &page(upper, 25.0)).unwrap().position, 25.0);
+        assert_eq!(record_for_page(&conn, &store, &page(lower, 16.0)).unwrap().position, 16.0);
+        clear_source_with_resume(&conn, &mut store, lower).unwrap();
+        assert_eq!(
+            record_for_page(&conn, &store, &page(upper, 33.0)).unwrap().position,
+            33.0,
+            "clearing lowercase b must not block uppercase B"
+        );
+        let rows = recent(&conn, 10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, upper);
+        assert_eq!(rows[0].position, 33.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_history_callbacks_must_match_their_originating_client_session() {
+        let (conn, dir) = temp_conn();
+        let resume_path = dir.join("resume.json");
+        let page = |source: &str, position: f64| HistoryRecord {
+            source: source.to_string(),
+            title: "A".into(),
+            kind: "file".into(),
+            position,
+            duration: 75.0,
+        };
+        let mut store = ResumeStore::load(resume_path);
+        store.begin_session_for(r"C:\Media\A.mkv", Some(7));
+        assert!(record_for_page_session(&conn, &store, &page(r"C:\Media\A.mkv", 25.0), Some(7)).is_ok());
+        assert!(record_for_page_session(&conn, &store, &page(r"C:\Media\A.mkv", 44.0), Some(8)).is_err());
+        // A fresh load of another source/ended old source rejects old page callbacks.
+        store.begin_session_for(r"C:\Media\B.mkv", Some(8));
+        assert!(record_for_page_session(&conn, &store, &page(r"C:\Media\A.mkv", 46.0), Some(7)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_large_bulk_clear_keeps_stale_sessions_blocked_in_both_stores() {
+        let (conn, dir) = temp_conn();
+        let resume_path = dir.join("resume.json");
+        let a = r"C:\Media\A.mkv";
+        let b = r"C:\Media\B.mkv";
+        {
+            let mut seed = ResumeStore::load(resume_path.clone());
+            seed.begin_session(a);
+            seed.record_for_session(a, 45.0, 75.0);
+            seed.begin_session(b);
+            seed.record_for_session(b, 30.0, 75.0);
+            seed.save().unwrap();
+        }
+        let mut stale = ResumeStore::load(resume_path.clone());
+        stale.begin_session(a);
+        let mut unrelated = ResumeStore::load(resume_path.clone());
+        unrelated.begin_session(b);
+        let mut clearing = ResumeStore::load(resume_path.clone());
+        clear_source_with_resume(&conn, &mut clearing, a).unwrap();
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for index in 0..1200 {
+                let source = format!(r"C:\Media\Hidden Item {index}.mkv");
+                record(
+                    &tx,
+                    &rec(&source, &format!("Item {index}"), 21.0, 75.0),
+                )
+                .unwrap();
+            }
+            record(&tx, &rec(r"C:\Media\Finished.mkv", "Finished", 74.0, 75.0)).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(clear_in_progress_with_resume(&conn, &mut clearing).unwrap(), 1200);
+        let history = recent(&conn, 2000).unwrap();
+        assert!(history.iter().all(|entry| entry.source != a));
+        assert!(history.iter().any(|entry| entry.source == r"C:\Media\Finished.mkv"));
+        let raw = std::fs::read_to_string(&resume_path).unwrap();
+        let lower = raw.to_lowercase();
+        assert!(!lower.contains("hidden item") && !lower.contains("finished.mkv"));
+        assert!(!lower.contains("media\\finished"));
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(parsed["cleared"].as_object().unwrap().len() <= 500);
+        let entries = parsed["entries"].as_object().unwrap();
+        assert!(entries.keys().any(|key| key.to_ascii_lowercase().ends_with("b.mkv")));
+        assert!(!entries.keys().any(|key| key.to_ascii_lowercase().ends_with("a.mkv")));
+        assert!(!entries.keys().any(|key| key.to_ascii_lowercase().contains("finished")));
+        assert!(ResumeStore::load(resume_path.clone()).point_for(a).is_none());
+
+        // The old session still cannot rewrite either store, while an
+        // unrelated active session and a finished video are preserved.
+        assert!(record_for_page(&conn, &stale, &rec(a, "A", 45.125, 75.0)).is_err());
+        assert!(!stale.record_for_session(a, 45.125, 75.0));
+        stale.save().unwrap();
+        assert!(record_for_page(&conn, &unrelated, &rec(b, "B", 31.0, 75.0)).is_ok());
+        assert!(unrelated.record_for_session(b, 31.0, 75.0));
+        unrelated.save().unwrap();
+        let reloaded = ResumeStore::load(resume_path.clone());
+        assert_eq!(reloaded.point_for(a), None);
+        assert_eq!(reloaded.point_for(b), Some(31.0));
+        assert!(recent(&conn, 2000).unwrap().iter().all(|entry| entry.source != a));
+        assert!(recent(&conn, 2000).unwrap().iter().any(|entry| entry.source == r"C:\Media\Finished.mkv"));
+
+        // A genuine replay can save again and survives a cold restart.
+        clearing.begin_session(a);
+        assert!(record_for_page(&conn, &clearing, &rec(a, "A", 27.0, 75.0)).is_ok());
+        assert!(clearing.record_for_session(a, 27.0, 75.0));
+        clearing.save().unwrap();
+        let cold = ResumeStore::load(resume_path.clone());
+        assert_eq!(cold.point_for(a), Some(27.0));
+        assert_eq!(cold.point_for(b), Some(31.0));
+        assert_eq!(resume_position(&conn, a, true), Some(27.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_oversized_bulk_clear_protects_a_row_cleared_in_the_same_batch() {
+        let (conn, dir) = temp_conn();
+        let resume_path = dir.join("resume.json");
+        let a = r"C:\Media\Batch A.mkv";
+        let b = r"C:\Media\Batch B.mkv";
+        {
+            let mut seed = ResumeStore::load(resume_path.clone());
+            seed.begin_session(a);
+            seed.record_for_session(a, 45.0, 75.0);
+            seed.begin_session(b);
+            seed.record_for_session(b, 30.0, 75.0);
+            seed.save().unwrap();
+            record(&conn, &rec(a, "Batch A", 45.0, 75.0)).unwrap();
+            record(&conn, &rec(b, "Batch B", 30.0, 75.0)).unwrap();
+        }
+        let mut stale = ResumeStore::load(resume_path.clone());
+        stale.begin_session(a);
+        let mut unrelated = ResumeStore::load(resume_path.clone());
+        unrelated.begin_session(b);
+        {
+            let tx = conn.unchecked_transaction().unwrap();
+            for index in 0..1100 {
+                let source = format!(r"C:\Media\Batch Hidden {index}.mkv");
+                record(&tx, &rec(&source, &format!("Hidden {index}"), 21.0, 75.0)).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let mut clearing = ResumeStore::load(resume_path.clone());
+        assert_eq!(clear_in_progress_with_resume(&conn, &mut clearing).unwrap(), 1102);
+        let raw = std::fs::read_to_string(&resume_path).unwrap();
+        let lower = raw.to_lowercase();
+        assert!(!lower.contains("batch hidden"));
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(parsed["cleared"].as_object().unwrap().len() <= 500);
+        assert!(parsed["entries"].as_object().unwrap().is_empty());
+        assert!(recent(&conn, 2000).unwrap().is_empty());
+        assert!(record_for_page(&conn, &stale, &rec(a, "Batch A", 44.0, 75.0)).is_err());
+        assert!(!stale.record_for_session(a, 44.0, 75.0));
+        stale.save().unwrap();
+        assert!(recent(&conn, 2000).unwrap().is_empty());
+        assert!(ResumeStore::load(resume_path.clone()).point_for(a).is_none());
+        // Unrelated B was cleared in this same batch, so the old B session is
+        // blocked too; fresh sessions for both sources can save.
+        assert!(!unrelated.record_for_session(b, 31.0, 75.0));
+        unrelated.save().unwrap();
+        assert!(ResumeStore::load(resume_path.clone()).point_for(b).is_none());
+        let mut replay = ResumeStore::load(resume_path.clone());
+        replay.begin_session(a);
+        assert!(replay.record_for_session(a, 27.0, 75.0));
+        replay.begin_session(b);
+        assert!(replay.record_for_session(b, 22.0, 75.0));
+        replay.save().unwrap();
+        let cold = ResumeStore::load(resume_path.clone());
+        assert_eq!(cold.point_for(a), Some(27.0));
+        assert_eq!(cold.point_for(b), Some(22.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_in_progress_handles_every_size_without_a_display_limit() {
+        for count in [0usize, 1, 20, 21, 40, 45, 1001] {
+            let (conn, dir) = temp_conn();
+            let resume_path = dir.join("resume.json");
+            {
+                let tx = conn.unchecked_transaction().unwrap();
+                for index in 0..count {
+                    let source = format!("C:\\Media\\Progress {index}.mkv");
+                    let entry = HistoryRecord {
+                        source: source.clone(),
+                        title: format!("Progress {index}"),
+                        kind: "file".into(),
+                        position: 30.0,
+                        duration: 100.0,
+                    };
+                    record(&tx, &entry).unwrap();
+                }
+                for index in 0..3 {
+                    record(
+                        &tx,
+                        &rec(&format!("C:\\Media\\Finished {index}.mkv"), &format!("Finished {index}"), 96.0, 100.0),
+                    )
+                    .unwrap();
+                }
+                tx.commit().unwrap();
+            }
+            let mut store = ResumeStore::load(resume_path.clone());
+            for index in 0..count {
+                store.record(&format!("C:\\Media\\Progress {index}.mkv"), 30.0, 100.0);
+            }
+            store.record(r"C:\Keep\untouched.mkv", 30.0, 100.0);
+            store.save().unwrap();
+            assert_eq!(in_progress(&conn, 20).unwrap().len().min(20), count.min(20));
+
+            let cleared = clear_in_progress_with_resume(&conn, &mut store).unwrap();
+            assert_eq!(cleared, count, "every in-progress row is cleared for count {count}");
+            assert!(in_progress(&conn, 20).unwrap().is_empty());
+            assert!(in_progress(&conn, 5000).unwrap().is_empty());
+            let remaining = recent(&conn, 5000).unwrap();
+            assert_eq!(remaining.len(), 3, "finished videos remain for count {count}");
+            assert!(remaining.iter().all(|entry| entry.title.starts_with("Finished")));
+            for index in 0..count {
+                assert_eq!(store.point_for(&format!("C:\\Media\\Progress {index}.mkv")), None);
+            }
+            assert_eq!(store.point_for(r"C:\Keep\untouched.mkv"), Some(30.0));
+            let reloaded = ResumeStore::load(resume_path.clone());
+            assert_eq!(reloaded.point_for(r"C:\Keep\untouched.mkv"), Some(30.0));
+            if count > 0 {
+                assert_eq!(reloaded.point_for(r"C:\Media\Progress 0.mkv"), None);
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn clear_all_removes_history_and_legacy_only_resume_but_keeps_other_records() {
+        let (conn, dir) = temp_conn();
+        record(&conn, &rec(r"C:\Media\A.mkv", "A", 45.0, 100.0)).unwrap();
+        record(&conn, &rec(r"C:\Media\Film.mkv", "Film", 99.0, 100.0)).unwrap();
+        queue_replace(&conn, &[QueueAdd { source: "q".into(), title: "Q".into(), ..Default::default() }]).unwrap();
+        let library_id = library_upsert(&conn, r"C:\Library\one.mkv", "Library one", "film", Some(2001), 10, 1).unwrap();
+        conn.execute(
+            "INSERT INTO subs(source_key, video, path, language) VALUES (?1, ?2, ?3, ?4)",
+            params!["a", "A", "a.srt", "en"],
+        )
+        .unwrap();
+        let resume_path = dir.join("resume.json");
+        resume_seed(
+            &resume_path,
+            &[
+                (r"C:\Media\A.mkv", 45.0),
+                (r"C:\Media\B.mkv", 30.0),
+                (r"C:\Legacy\Only.mkv", 20.0),
+            ],
+        );
+        let mut store = ResumeStore::load(resume_path.clone());
+        clear_all_with_resume(&conn, &mut store).unwrap();
+        assert!(recent(&conn, 50).unwrap().is_empty());
+        assert!(store.entries().is_empty());
+        let reloaded = ResumeStore::load(resume_path.clone());
+        assert!(reloaded.entries().is_empty(), "legacy-only resume entries are gone too");
+        assert_eq!(reloaded.point_for(r"C:\Legacy\Only.mkv"), None);
+        assert!(
+            !store.is_suppressed("http://127.0.0.1:9/new-url.mkv"),
+            "a brand new URL is not blocked by clear all"
+        );
+        assert_eq!(queue_list(&conn).unwrap().len(), 1);
+        assert_eq!(library_get(&conn, library_id).unwrap().title, "Library one");
+        let subs: i64 = conn.query_row("SELECT COUNT(*) FROM subs", [], |row| row.get(0)).unwrap();
+        assert_eq!(subs, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_resume_save_propagates_and_a_later_save_finishes_the_clear() {
+        let (conn, dir) = temp_conn();
+        record(&conn, &rec(r"C:\Media\A.mkv", "A", 45.0, 100.0)).unwrap();
+        let resume_path = dir.join("resume.json");
+        resume_seed(&resume_path, &[(r"C:\Media\A.mkv", 45.0)]);
+        let mut store = ResumeStore::load(resume_path.clone());
+        let tmp = resume_path.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let failed = clear_source_with_resume(&conn, &mut store, r"C:\Media\A.mkv");
+        assert!(failed.is_err(), "a failed resume save is reported");
+        std::fs::remove_dir(&tmp).unwrap();
+        store.save().unwrap();
+        let reloaded = ResumeStore::load(resume_path.clone());
+        assert_eq!(reloaded.point_for(r"C:\Media\A.mkv"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queue_kind_and_duration_survive_cold_reload_and_older_rows_migrate() {
+        let (conn, dir) = temp_conn();
+        let saved = queue_replace(
+            &conn,
+            &[QueueAdd {
+                source: "https://www.youtube.com/watch?v=yyyyyyyyyyy".into(),
+                title: "Clip".into(),
+                kind: "yt".into(),
+                duration: Some(75.0),
+            }],
+        )
+        .unwrap();
+        assert_eq!(saved[0].kind, "yt");
+        assert_eq!(saved[0].duration, Some(75.0));
+        let db_path = dir.join("history.sqlite3");
+        drop(conn);
+        let conn = open(&db_path).unwrap();
+        let rows = queue_list(&conn).unwrap();
+        assert_eq!(rows[0].kind, "yt", "a cold restart keeps helper playback info");
+        assert_eq!(rows[0].duration, Some(75.0));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A v3 database with the old queue columns migrates and reads the old
+        // row as an ordinary entry (empty kind, no duration).
+        let dir = std::env::temp_dir().join(format!(
+            "goose-history-queue-old-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.sqlite3");
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    position INTEGER NOT NULL
+                );
+                CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+                INSERT INTO schema_meta(key, value) VALUES('version', 1);
+                INSERT INTO queue(source, title, position) VALUES('old.mkv', 'Old clip', 0);",
+            )
+            .unwrap();
+        }
+        let conn = open(&path).unwrap();
+        let rows = queue_list(&conn).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].kind, "");
+        assert_eq!(rows[0].duration, None);
+        let saved = queue_replace(
+            &conn,
+            &[
+                QueueAdd { source: "old.mkv".into(), title: "Old clip".into(), ..Default::default() },
+                QueueAdd {
+                    source: "new-yt".into(),
+                    title: "New".into(),
+                    kind: "yt".into(),
+                    duration: Some(42.0),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(saved[1].kind, "yt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_session_history_records_are_rejected_but_fresh_session_is_allowed() {
+        let (conn, dir) = temp_conn();
+        record(&conn, &rec(r"C:\Media\A.mkv", "A", 45.0, 100.0)).unwrap();
+        let resume_path = dir.join("resume.json");
+        resume_seed(&resume_path, &[(r"C:\Media\A.mkv", 45.0)]);
+        let mut old_session = ResumeStore::load(resume_path.clone());
+        old_session.begin_session(r"C:\Media\A.mkv");
+        let mut clearing = ResumeStore::load(resume_path.clone());
+        clear_source_with_resume(&conn, &mut clearing, r"C:\Media\A.mkv").unwrap();
+        let delayed = rec(r"C:\Media\A.mkv", "A", 44.0, 100.0);
+        let rejected = record_for_page(&conn, &old_session, &delayed);
+        assert!(rejected.is_err(), "a delayed record from the old session is rejected");
+        assert!(recent(&conn, 10).unwrap().iter().all(|entry| entry.source != r"C:\Media\A.mkv"));
+        // A genuine new load starts a fresh session and may record again.
+        old_session.begin_session(r"C:\Media\A.mkv");
+        let accepted = record_for_page(&conn, &old_session, &delayed).unwrap();
+        assert_eq!(accepted.position, 44.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_all_tombstones_history_only_urls_but_allows_brand_new_url() {
+        let (conn, dir) = temp_conn();
+        let url = "https://example.invalid/old.mkv";
+        record(&conn, &rec(url, "Old URL", 30.0, 100.0)).unwrap();
+        let resume_path = dir.join("resume.json");
+        let mut old_session = ResumeStore::load(resume_path.clone());
+        old_session.begin_session(url);
+        let mut clearing = ResumeStore::load(resume_path.clone());
+        clear_all_with_resume(&conn, &mut clearing).unwrap();
+        assert!(!old_session.progress_allowed(url), "old URL session is invalidated by clear-all");
+        let fresh_url = "https://example.invalid/new.mkv";
+        assert!(!old_session.progress_allowed(fresh_url), "every pre-clear session is blocked");
+        let rejected = record_for_page(&conn, &old_session, &rec(url, "Old URL", 29.0, 100.0));
+        assert!(rejected.is_err());
+        let rejected_new = record_for_page(&conn, &old_session, &rec(fresh_url, "New URL", 24.0, 100.0));
+        assert!(rejected_new.is_err(), "old session cannot write a source it had not opened yet");
+        old_session.begin_session(fresh_url);
+        assert!(old_session.progress_allowed(fresh_url));
+        let accepted = record_for_page(&conn, &old_session, &rec(fresh_url, "New URL", 25.0, 100.0));
+        assert!(accepted.is_ok(), "fresh playback of a brand new URL is accepted after clear-all");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

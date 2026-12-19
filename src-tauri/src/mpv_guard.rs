@@ -9,7 +9,7 @@
 use std::path::Path;
 
 use serde_json::Value;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 use tauri_plugin_libmpv::MpvExt;
 
 use crate::paths;
@@ -514,9 +514,18 @@ fn check_read_for_page(name: &str, format: &str) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn mpv_load(app: AppHandle, path: String, start: Option<f64>) -> Result<(), String> {
+pub async fn mpv_load(
+    app: AppHandle,
+    path: String,
+    start: Option<f64>,
+    session: Option<u64>,
+) -> Result<(), String> {
     let text = path.trim();
     check_load_for_page(text)?;
+    // A fresh load (local file or direct URL) starts a new playback session,
+    // so an earlier clear no longer blocks recording its new progress.
+    let state = app.state::<std::sync::Mutex<crate::resume::ResumeStore>>();
+    crate::engine::lock(&state).begin_session_for(text, session);
     // H8.1: a new load raises the token any delayed live work watches.
     crate::ytdlp::note_load();
     run(app, "loadfile".into(), load_args(text, start)).await

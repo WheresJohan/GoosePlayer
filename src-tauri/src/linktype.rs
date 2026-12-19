@@ -171,11 +171,15 @@ pub fn set_link_type(
     // H6: the app's own switch is the settings field. The start reads it from
     // the settings file, and the registry only decides whether Windows routes
     // a `gooseplayer:` link here at all.
-    let mut next = crate::engine::lock(&state).clone();
-    next.link_type_enabled = registered;
-    crate::settings::save_to(&crate::paths::settings_file(), &next)?;
-    *crate::engine::lock(&state) = next;
-    Ok(registered)
+    let (next, ()) = crate::with_settings_locked(
+        &crate::paths::settings_file(),
+        state.inner(),
+        |next| {
+            next.link_type_enabled = registered;
+            Ok(())
+        },
+    )?;
+    Ok(next.link_type_enabled)
 }
 
 #[tauri::command]

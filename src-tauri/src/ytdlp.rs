@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
 use crate::paths;
@@ -931,7 +931,7 @@ fn headers(value: &serde_json::Value) -> Vec<(String, String)> {
 }
 
 /// Only the fields the player uses; a hostile answer cannot reach mpv.
-pub fn parse_video(_page_url: &str, value: &serde_json::Value) -> Result<JobPreview, String> {
+pub fn parse_video(page_url: &str, value: &serde_json::Value) -> Result<JobPreview, String> {
     let title = text(value, "title");
     if title.is_empty() {
         return Err("The link helper did not name a video.".into());
@@ -1023,6 +1023,7 @@ pub fn parse_video(_page_url: &str, value: &serde_json::Value) -> Result<JobPrev
         title: title.clone(),
         formats,
         is_live,
+        source: page_url.to_string(),
     };
     let id = crate::streams::store(job);
     Ok(JobPreview {
@@ -1237,6 +1238,7 @@ pub async fn yt_play(
     job: String,
     height: Option<u32>,
     start: Option<f64>,
+    session: Option<u64>,
 ) -> Result<(), String> {
     use tauri_plugin_libmpv::MpvExt;
     let work = crate::streams::get(&job).ok_or("That video's links have expired; open it again.")?;
@@ -1248,6 +1250,11 @@ pub async fn yt_play(
         None
     };
     let args = play_args(&work, height, start)?;
+    // Helper-backed playback is a genuine new session for its page URL.
+    {
+        let state = app.state::<std::sync::Mutex<crate::resume::ResumeStore>>();
+        crate::engine::lock(&state).begin_session_for(&work.source, session);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         app.mpv()
             .command("loadfile", &args, "main")
@@ -1501,6 +1508,7 @@ mod tests {
         let job = crate::streams::Job {
             title: text(&value, "title"),
             is_live: false,
+            source: String::new(),
             formats: vec![crate::streams::StreamFormat {
                 height: Some(360),
                 video: "https://cdn/v.mp4".into(),
@@ -1572,6 +1580,7 @@ mod tests {
         let mut job = crate::streams::Job {
             title: "A video".into(),
             is_live: false,
+            source: String::new(),
             formats: vec![crate::streams::StreamFormat {
                 height: Some(1080),
                 video: "https://cdn/v.mp4".into(),
@@ -1610,6 +1619,7 @@ mod tests {
         let mut job = crate::streams::Job {
             title: "A live stream".into(),
             is_live: true,
+            source: String::new(),
             formats: vec![crate::streams::StreamFormat {
                 height: Some(1080),
                 video: "https://cdn/live-v.m3u8".into(),
