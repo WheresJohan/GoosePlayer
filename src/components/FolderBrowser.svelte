@@ -3,7 +3,7 @@
   import Modal from "./Modal.svelte";
   import Icon from "./Icon.svelte";
   import { player } from "../lib/player.svelte";
-  import { notify, openDialog } from "../lib/state.svelte";
+  import { closeDialog, notify, openDialog, ui } from "../lib/state.svelte";
   import { api, type BrowseEntry, type BrowseListing, type Place } from "../lib/api";
   import { crumbs, formatSize, formatWhen, rowLabel } from "../lib/browse";
 
@@ -176,10 +176,20 @@
     }
     try {
       // J2.5: a media server's file opens as a link, through the link path.
-      await player.openLink(row.url);
+      const opened = await player.openLink(row.url);
+      closeAfterOpen(opened);
     } catch (problem) {
       notify(String(problem), { tone: "warn" });
     }
+  }
+
+  // Opening a file leaves the folders behind: the window closes only when
+  // this row's open actually succeeded. The outcome comes from the open
+  // itself, not from `player.hasFile`: a file loaded earlier leaves that
+  // true even when this open fails. A playlist picker that replaced this
+  // dialog keeps its place either way.
+  function closeAfterOpen(opened: boolean) {
+    if (opened && ui.dialog === "folders") closeDialog();
   }
 
   async function openRow(row: BrowseEntry) {
@@ -188,13 +198,13 @@
       return;
     }
     try {
-      if (row.kind === "playlist") {
-        // A playlist keeps its own flow: it becomes a queue.
-        await player.openPath(row.path);
-      } else {
-        // G3.3: the same plan a dropped file gets.
-        await player.openPaths([row.path]);
-      }
+      const opened =
+        row.kind === "playlist"
+          ? // A playlist keeps its own flow: it becomes a queue.
+            await player.openPath(row.path)
+          : // G3.3: the same plan a dropped file gets.
+            await player.openPaths([row.path]);
+      closeAfterOpen(opened);
     } catch (problem) {
       notify(String(problem), { tone: "warn" });
     }

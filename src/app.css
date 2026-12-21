@@ -1,6 +1,7 @@
 :root {
   /* Tint for chips, hovers and selected rows: white on dark panels, black on light ones. */
   --tint: 255, 255, 255;
+  --goose-ink: brightness(0) invert(1);
   --font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
   --radius: 16px;
   --glass: rgba(14, 14, 16, 0.74);
@@ -12,6 +13,7 @@
 
 [data-theme="light"] {
   --tint: 0, 0, 0;
+  --goose-ink: brightness(0);
 }
 
 * {
@@ -118,15 +120,6 @@ textarea {
   font-size: 18px;
   font-weight: 650;
   letter-spacing: -0.02em;
-}
-
-.brand-dot {
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: var(--accent);
-  box-shadow: 0 0 18px var(--accent);
-  flex: none;
 }
 
 .empty-body {

@@ -14,6 +14,10 @@
   import RangeRow from "./RangeRow.svelte";
   import Switch from "./Switch.svelte";
   import OpenSubtitlesSettings from "./OpenSubtitlesSettings.svelte";
+  // The About section shows these files as they are in the repo root, so the
+  // texts on screen cannot drift from the files shipped with the app.
+  import licenseText from "../../LICENSE?raw";
+  import thirdPartyText from "../../THIRD_PARTY_NOTICES.md?raw";
 
   const settings = $derived(player.settings);
   const picture = $derived(player.picture);
@@ -26,6 +30,7 @@
   let toolsBusy = $state(false);
   const updateInfo = $derived(updater.info);
   const tmdbLogo = new URL("../lib/assets/tmdb-logo.svg", import.meta.url).href;
+  const gooseIcon = new URL("../lib/assets/gooseplayer-icon.svg", import.meta.url).href;
 
   // G4.4: the TMDB key. The page sends it once and never gets it back.
   let tmdbKey = $state("");
@@ -354,6 +359,29 @@
       {picture.autoCrop ? "Looking for bars…" : "Remove black bars"}
     </button>
     <button class="btn small ghost" onclick={() => void player.resetPicture()}><Icon name="reset" size={14} /> Reset picture</button>
+  </div>
+
+  <div class="row">
+    <span class="row-label">Upscaling</span>
+    <div class="row-control">
+      <div class="segmented" role="group" aria-label="Upscaling">
+        <button class:on={settings.upscalePreset === "off"} aria-pressed={settings.upscalePreset === "off"} onclick={() => void player.setUpscalePreset("off")}>Off</button>
+        <button class:on={settings.upscalePreset === "sharpen"} aria-pressed={settings.upscalePreset === "sharpen"} onclick={() => void player.setUpscalePreset("sharpen")}>Sharpen</button>
+        <button class:on={settings.upscalePreset === "fsr"} aria-pressed={settings.upscalePreset === "fsr"} onclick={() => void player.setUpscalePreset("fsr")}>FSR</button>
+        <button class:on={settings.upscalePreset === "anime4k"} aria-pressed={settings.upscalePreset === "anime4k"} title="For cartoons. It can make HDR films darker." onclick={() => void player.setUpscalePreset("anime4k")}>Anime4K</button>
+      </div>
+    </div>
+  </div>
+  <div class="row">
+    <span class="row-label">Ambient glow</span>
+    <div class="row-control">
+      <div class="segmented" role="group" aria-label="Ambient glow">
+        <button class:on={settings.ambientGlow === "off"} aria-pressed={settings.ambientGlow === "off"} onclick={() => void player.setAmbientGlow("off")}>Off</button>
+        <button class:on={settings.ambientGlow === "soft"} aria-pressed={settings.ambientGlow === "soft"} onclick={() => void player.setAmbientGlow("soft")}>Soft</button>
+        <button class:on={settings.ambientGlow === "medium"} aria-pressed={settings.ambientGlow === "medium"} onclick={() => void player.setAmbientGlow("medium")}>Medium</button>
+        <button class:on={settings.ambientGlow === "strong"} aria-pressed={settings.ambientGlow === "strong"} onclick={() => void player.setAmbientGlow("strong")}>Strong</button>
+      </div>
+    </div>
   </div>
 </section>
 
@@ -786,7 +814,10 @@
 
 <section class="section" id="settings-about">
   <h3>About</h3>
-  <p class="about-line">GoosePlayer <span class="about-version">{player.appVersion}</span></p>
+  <div class="about-brand">
+    <img class="about-icon" src={gooseIcon} alt="GoosePlayer icon" />
+    <p class="about-line">GoosePlayer <span class="about-version">{player.appVersion}</span></p>
+  </div>
   <div class="button-row">
     <button class="btn small" onclick={() => void checkForUpdates()} disabled={!!updater.phase}>
       {updater.phase === "checking" ? "Checking…" : "Check for updates"}
@@ -824,9 +855,19 @@
     <img class="tmdb-logo" src={tmdbLogo} alt="TMDB" />
     <p>This program uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.</p>
   </div>
-  <p class="footnote">
-    Third-party notices: THIRD_PARTY_NOTICES.md, in the folder of the app.
-  </p>
+  <details class="legal-block">
+    <summary>License</summary>
+    <p class="hint">GoosePlayer is released under the MIT License.</p>
+    <pre class="legal-text">{licenseText.trim()}</pre>
+  </details>
+  <details class="legal-block">
+    <summary>Third-party notices</summary>
+    <p class="hint">
+      The components GoosePlayer carries, with their licences and origins. The same text is in
+      THIRD_PARTY_NOTICES.md, in the folder of the app, next to the licence texts in the licenses folder.
+    </p>
+    <pre class="legal-text">{thirdPartyText.trim()}</pre>
+  </details>
 </section>
 
 <style>
@@ -844,8 +885,20 @@
     gap: 6px;
     min-width: 240px;
   }
-  .about-line {
+  .about-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
     margin: 2px 0 8px;
+  }
+  .about-icon {
+    width: 36px;
+    height: 36px;
+    flex: none;
+    filter: var(--goose-ink);
+  }
+  .about-line {
+    margin: 0;
     font-size: 14px;
   }
   .about-version {
@@ -895,6 +948,28 @@
     font-size: 11.5px;
     line-height: 1.4;
     opacity: 0.8;
+    font-family: inherit;
+  }
+  .legal-block {
+    margin-top: 10px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 8px 10px;
+  }
+  .legal-block summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .legal-text {
+    margin: 6px 0 2px;
+    max-height: 240px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 11.5px;
+    line-height: 1.4;
+    opacity: 0.85;
     font-family: inherit;
   }
   .chips {

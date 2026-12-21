@@ -33,12 +33,28 @@ import {
   isUsefulCrop,
   type BboxSample,
 } from "./crop";
-import { nextIndex, nextRepeat, nextUntriedIndex, prevIndex } from "./queue";
-import { chapterKind, kindWord, skipLabel, type ChapterKind } from "./chapters";
+import {
+  insertQueueItem,
+  isYouTubeWatchUrl,
+  nextIndex,
+  nextRepeat,
+  nextUntriedIndex,
+  prevIndex,
+} from "./queue";
+import {
+  autoSkipEnabled,
+  chapterEndTime,
+  chapterKind,
+  kindWord,
+  skipLabel,
+  upcomingSkipChapter,
+  SKIP_LEAD_SECONDS,
+  type ChapterKind,
+} from "./chapters";
 import { isPictureSubtitle, subtitleProperties, subtitleTrackToRestore } from "./subtitles";
 import { isLocalMediaPath } from "./timing";
 import { playbackErrorMessage, updateHintFor } from "./errors";
-import { historyApi, type HistoryEntry } from "./history";
+import { historyApi, type HistoryEntry, type QueueAdd } from "./history";
 import { queueStore, type QueueStoreEntry } from "./queueStore";
 import { idleState, type AfterPlaybackAction, type SleepTimerState } from "./sleepTimer";
 import {
@@ -130,9 +146,13 @@ class Player {
   chapters = $state<Chapter[]>([]);
   chapter = $state(-1);
   /** C5.2: the chapter button's offer, or null when the chapter is ordinary. */
-  chapterSkip = $state<{ index: number; kind: ChapterKind; label: string; auto: boolean } | null>(null);
+  chapterSkip = $state<{ index: number; kind: ChapterKind; label: string; auto: boolean; upcoming?: boolean } | null>(null);
   private skippedChapter = -1;
   private manualChapterSeek = -1;
+  /** Chapters whose automatic skip was announced early, and ones the owner
+   * asked to play anyway from that announcement. Both reset per file. */
+  private announcedSkips = new Set<number>();
+  private dismissedAutoSkips = new Set<number>();
   tracks = $state<Track[]>([]);
   audioDevices = $state<AudioDevice[]>([]);
   audioDevice = $state("");
@@ -223,6 +243,14 @@ class Player {
   private playbackIntent = 0;
   private savedHwdec: string | null = null;
   private failedEntries = new Set<string>();
+  /** Saved-queue hydration: no snapshot may be written before it settles,
+   * and the initial empty queue must never overwrite the saved one. */
+  private queueHydrated = false;
+  private queueHydration: Promise<void> | null = null;
+  private queueSnapshotPending = false;
+  /** The explicit queue set before hydration, restored after the saved
+   * queue loads so the store's load cannot overwrite it. */
+  private deferredQueue: { items: QueueItem[]; index: number } | null = null;
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private settingsRevision = 0;
   private saveSequence = 0;
@@ -304,6 +332,10 @@ class Player {
       });
 
       await api.waitMpv();
+      // Hydrate the saved queue before anything can write a snapshot (the
+      // open-arg listener and an explicit startup file both come later, so
+      // explicit startup playback still wins over the restored queue).
+      await this.hydrateQueue();
       void this.refreshHistory();
       await setProp("volume", this.settings.volume);
       await setProp("mute", this.settings.muted);
@@ -513,6 +545,8 @@ class Player {
     this.chapterSkip = null;
     this.skippedChapter = -1;
     this.manualChapterSeek = -1;
+    this.announcedSkips.clear();
+    this.dismissedAutoSkips.clear();
     await this.refreshTracks();
     if (!this.sessionCurrent(session, source)) return;
     // mpv keeps sub-delay/sub-speed across loads, so a fresh file starts from
@@ -779,83 +813,86 @@ class Player {
     }
   }
 
-  async openAt(path: string, position: number | null) {
+  async openAt(path: string, position: number | null): Promise<boolean> {
     this.requestedSeek = position && position > 1 ? { path, position } : null;
-    await this.openPath(path);
+    return await this.openPath(path);
   }
 
-  async openPath(path: string) {
+  /** Whether this open actually succeeded. Failures are already reported
+   * (a notice); callers such as the folder browser use the outcome to decide
+   * whether to close, instead of guessing from `hasFile`, which an earlier
+   * file can leave true. */
+  async openPath(path: string): Promise<boolean> {
     const target = path.trim();
-    if (!target) return;
+    if (!target) return false;
     if (this.hasFile && this.settings.openInNewWindow && !isStreamUrl(target)) {
       try {
         await api.openInNewWindow(target);
         notify("Opened in a new window");
-        return;
+        return true;
       } catch (error) {
         notify(String(error), { tone: "warn" });
       }
     }
     try {
       if (isStreamUrl(target)) {
-        await this.openLink(target);
-        return;
+        return await this.openLink(target);
       }
       const plan = await api.planOpen(target);
       if (plan.kind === "subtitle") {
-        await this.addSubtitle(target);
-        return;
+        return await this.addSubtitle(target);
       }
       if (plan.kind === "playlist") {
-        await this.openPlaylistFile(target);
-        return;
+        return await this.openPlaylistFile(target);
       }
       if (plan.kind === "url") {
-        await this.openLink(target);
-        return;
+        return await this.openLink(target);
       }
-      await this.loadQueue(plan);
+      return await this.loadQueue(plan);
     } catch (error) {
       notify(String(error), { tone: "warn" });
+      return false;
     }
   }
 
-  async openPaths(paths: string[]) {
+  /** Whether this open actually succeeded; see `openPath`. */
+  async openPaths(paths: string[]): Promise<boolean> {
     const list = paths.filter((path) => path.trim());
-    if (!list.length) return;
+    if (!list.length) return false;
     const subtitles = list.filter(isSubtitlePath);
     const media = list.filter((path) => !isSubtitlePath(path));
     if (!media.length) {
-      for (const subtitle of subtitles) await this.addSubtitle(subtitle);
-      return;
+      let opened = true;
+      for (const subtitle of subtitles) opened = (await this.addSubtitle(subtitle)) && opened;
+      return opened;
     }
     this.pendingSubtitles = subtitles;
     if (media.length === 1) {
-      await this.openPath(media[0]);
-      return;
+      return await this.openPath(media[0]);
     }
     try {
       const plan = await api.planPaths(media);
-      await this.loadQueue(plan);
+      return await this.loadQueue(plan);
     } catch (error) {
       notify(String(error), { tone: "warn" });
+      return false;
     }
   }
 
-  async openLink(text: string) {
+  /** Whether this open actually succeeded; see `openPath`. */
+  async openLink(text: string): Promise<boolean> {
     const work = beginLinkWork();
     try {
-      await this.openLinkNow(text, work);
+      return await this.openLinkNow(text, work);
     } finally {
       // Once the engine has the file, its answer ends the notice.
       if (this.loadWork !== work) endLinkWork(work);
     }
   }
 
-  private async openLinkNow(text: string, work: number) {
+  private async openLinkNow(text: string, work: number): Promise<boolean> {
     if (!isDirectLink(text)) {
-      await this.openPageLink(text, work);
-      return;
+      return await this.openPageLink(text, work);
     }
     try {
       const result = await api.resolveLink(text);
@@ -865,12 +902,11 @@ class Player {
         this.failedEntries.clear();
         this.folder = null;
         queueStore.replaceFromPlayback(this.queue, 0);
-        await this.playIndex(0, work);
-        return;
+        return await this.playIndex(0, work);
       }
       if (!result.entries.length) {
         notify("That playlist has no playable entries.", { tone: "warn" });
-        return;
+        return false;
       }
       ui.playlist = result.entries;
       ui.playlistTitle = formatPlaylistChannels(result.entries.length);
@@ -878,13 +914,15 @@ class Player {
         this.warnSkipped(result.skipped);
       }
       ui.dialog = "playlist";
+      return true;
     } catch (error) {
       notify(String(error), { tone: "warn" });
+      return false;
     }
   }
 
   /** A page link (YouTube, Twitch, Vimeo, …) goes through the link helper. */
-  private async openPageLink(url: string, work: number) {
+  private async openPageLink(url: string, work: number): Promise<boolean> {
     try {
       let tools = await api.ytToolsStatus();
       if (!tools.installed) {
@@ -897,11 +935,10 @@ class Player {
         }
         setLinkWork(work, "Opening the link…");
       }
-      if (!tools.installed) return;
+      if (!tools.installed) return false;
       const result = await api.ytResolve(url, false);
       if (result.kind === "playlist") {
-        this.queueYtPlaylist(result.playlist);
-        return;
+        return await this.queueYtPlaylist(result.playlist);
       }
       const video = result.video;
       // H7: the resolve above is this open's one helper run; `startYt` reuses
@@ -914,20 +951,22 @@ class Player {
       this.failedEntries.clear();
       this.folder = null;
       queueStore.replaceFromPlayback(this.queue, 0);
-      await this.playIndex(0, work);
+      const opened = await this.playIndex(0, work);
       const list = playlistIdOf(url);
-      if (list) {
+      if (opened && list) {
         notify(`Playing “${video.title}”.`, {
           ms: 7000,
           action: { label: "Add the whole playlist", run: () => void this.addYtPlaylist(list) },
         });
       }
+      return opened;
     } catch (error) {
       await this.ytFailure(url, String(error));
+      return false;
     }
   }
 
-  private queueYtPlaylist(preview: YtPlaylistPreview) {
+  private async queueYtPlaylist(preview: YtPlaylistPreview): Promise<boolean> {
     this.queue = preview.entries.map((entry) => ({
       path: entry.url,
       name: entry.title,
@@ -943,7 +982,7 @@ class Player {
         ms: 5000,
       });
     }
-    void this.playIndex(0);
+    return await this.playIndex(0);
   }
 
   async addYtPlaylist(list: string) {
@@ -971,7 +1010,7 @@ class Player {
     work: number | null,
     session: number,
     explicit: number | null,
-  ) {
+  ): Promise<boolean> {
     try {
       // H7: one helper run per open. `openPageLink` already resolved this
       // page; a resume, a `gooseplayer:` link and a queue entry arrive here
@@ -981,11 +1020,11 @@ class Player {
       this.ytPrepared = null;
       if (!video) {
         const result = await api.ytResolve(item.path, false);
-        if (session !== this.playbackSession) return;
+        if (session !== this.playbackSession) return false;
         if (result.kind !== "video") throw new Error("That link is a playlist, not a video.");
         video = result.video;
       }
-      if (session !== this.playbackSession) return;
+      if (session !== this.playbackSession) return false;
       this.ytJob = video.job;
       this.ytHeights = video.heights;
       this.ytChannel = video.channel;
@@ -994,18 +1033,23 @@ class Player {
       this.duration = video.duration ?? 0;
       this.live = video.isLive;
       this.chapters = video.chapters.map((chapter) => ({ time: chapter.start, title: chapter.title }));
+      this.chapterSkip = null;
+      this.announcedSkips.clear();
+      this.dismissedAutoSkips.clear();
       const start = explicit !== null ? explicit : resume;
       const height = this.preferredHeight(video.heights);
       this.ytHeight = height;
       this.loadWork = work;
       await api.ytPlay(video.job, height, start, session);
-      if (session !== this.playbackSession) return;
+      if (session !== this.playbackSession) return false;
       await this.writeProp("pause", false, () => this.readPause()).catch(() => undefined);
+      return true;
     } catch (error) {
-      if (session !== this.playbackSession) return;
+      if (session !== this.playbackSession) return false;
       this.loading = false;
       if (this.loadWork === work) this.endLoadWork();
       await this.ytFailure(item.path, String(error));
+      return false;
     }
   }
 
@@ -1097,19 +1141,18 @@ class Player {
     await this.playIndex(index);
   }
 
-  private async openPlaylistFile(path: string) {
+  private async openPlaylistFile(path: string): Promise<boolean> {
     const result = await api.resolveLink(path);
     if (result.kind === "stream") {
       this.queue = [{ path: result.url, name: baseName(result.url) || result.url, duration: null }];
       this.failedEntries.clear();
       this.folder = null;
       queueStore.replaceFromPlayback(this.queue, 0);
-      await this.playIndex(0);
-      return;
+      return await this.playIndex(0);
     }
     if (!result.entries.length) {
       notify("That playlist has no playable entries.", { tone: "warn" });
-      return;
+      return false;
     }
     ui.playlist = result.entries;
     ui.playlistTitle = `${baseName(path)} — ${formatEntries(result.entries.length)}`;
@@ -1117,6 +1160,7 @@ class Player {
       this.warnSkipped(result.skipped);
     }
     ui.dialog = "playlist";
+    return true;
   }
 
   /** "1 entry skipped…", not "1 entries skipped…". */
@@ -1128,34 +1172,34 @@ class Player {
     });
   }
 
-  private async loadQueue(plan: OpenPlan) {
+  private async loadQueue(plan: OpenPlan): Promise<boolean> {
     if (!plan.queue.length) {
       notify("No playable file was found.", { tone: "warn" });
-      return;
+      return false;
     }
     this.queue = plan.queue;
     this.failedEntries.clear();
     this.folder = plan.folder;
     queueStore.replaceFromPlayback(this.queue, plan.index);
-    await this.playIndex(plan.index);
+    return await this.playIndex(plan.index);
   }
 
   /** `opened` is the notice of a link that is being opened already; a link
    * from the queue gets its own here. */
-  private async playIndex(index: number, opened: number | null = null) {
+  private async playIndex(index: number, opened: number | null = null): Promise<boolean> {
     const item = this.queue[index];
-    if (!item) return;
+    if (!item) return false;
     // The engine drops what it was loading for this one.
     this.endLoadWork();
     const work = opened ?? (isStreamUrl(item.path) ? beginLinkWork() : null);
     try {
-      await this.playItem(item, index, work);
+      return await this.playItem(item, index, work);
     } finally {
       if (work !== null && work !== opened && this.loadWork !== work) endLinkWork(work);
     }
   }
 
-  private async playItem(item: QueueItem, index: number, work: number | null) {
+  private async playItem(item: QueueItem, index: number, work: number | null): Promise<boolean> {
     // Switching playback starts a new session before any await: the old
     // resume notice and its saved action can no longer touch this file.
     const session = ++this.playbackSession;
@@ -1171,7 +1215,7 @@ class Player {
     this.pendingResume = null;
     this.explicitSeek = null;
     await api.flushResume().catch(() => undefined);
-    if (session !== this.playbackSession) return;
+    if (session !== this.playbackSession) return false;
     this.queueIndex = index;
     queueStore.setCurrentIndex(index);
     this.path = item.path;
@@ -1200,12 +1244,12 @@ class Player {
     // Keep the copy decoder across the load while a filter stays on. Without
     // a filter the configured mode comes back before the next file.
     if (!this.picture.flipH && !this.picture.flipV) await this.restoreHwdec();
-    if (session !== this.playbackSession) return;
+    if (session !== this.playbackSession) return false;
     ui.countdown = null;
     let resume: number | null = null;
     if (explicit === null && this.settings.resumeEnabled) {
       resume = await this.resumePositionFor(item.path);
-      if (session !== this.playbackSession) return;
+      if (session !== this.playbackSession) return false;
     }
     if (explicit !== null) {
       this.explicitSeek = { session, source: item.path, position: explicit };
@@ -1213,26 +1257,27 @@ class Player {
       this.pendingResume = { session, source: item.path, position: resume };
     }
     if (item.kind === "yt") {
-      await this.startYt(item, resume, work, session, explicit);
-      return;
+      return await this.startYt(item, resume, work, session, explicit);
     }
     try {
       this.loadWork = work;
       await loadMedia(item.path, null, session);
-      if (session !== this.playbackSession) return;
+      if (session !== this.playbackSession) return false;
       // mpv can keep an old absolute crop across a load when the new frame is
       // big enough; clear it before the first frame is seen.
       if (this.picture.crop === "none" && !this.picture.autoCrop) {
         await this.writeProp("video-crop", "", () => this.readCrop());
-        if (session !== this.playbackSession) return;
+        if (session !== this.playbackSession) return false;
       }
       // mpv keeps `pause=yes` across `loadfile`; a freshly opened file plays.
       await this.writeProp("pause", false, () => this.readPause());
+      return true;
     } catch (error) {
-      if (session !== this.playbackSession) return;
+      if (session !== this.playbackSession) return false;
       this.loading = false;
       this.endLoadWork();
       notify(String(error), { tone: "warn" });
+      return false;
     }
   }
 
@@ -1473,6 +1518,9 @@ class Player {
     // be undone by the automatic skip.
     this.manualChapterSeek = this.chapterAt(target);
     this.position = target;
+    // A paused file reports no time-pos after this, so offer a skip that is
+    // now near (or at) the playhead right away instead of waiting for one.
+    this.updateChapterSkip(target);
     this.ended = false;
     this.endedHandled = false;
     try {
@@ -1497,8 +1545,8 @@ class Player {
     if (!hint) return;
     const chapter = this.chapters[hint.index];
     if (!chapter) return;
-    const next = this.chapters[hint.index + 1];
-    const target = next ? next.time : this.duration;
+    const target = chapterEndTime(this.chapters, hint.index, this.duration);
+    if (target === null) return;
     const from = chapter.time + 0.05;
     // The time-pos watcher clears `chapterSkip` as soon as the new chapter
     // starts, so remember whether this jump was the automatic one.
@@ -1548,22 +1596,61 @@ class Player {
     const index = this.chapterAt(position);
     const chapter = this.chapters[index];
     const kind = chapter ? chapterKind(chapter.title) : null;
-    if (!chapter || !kind) {
+    if (chapter && kind) {
+      const auto =
+        autoSkipEnabled(kind, this.settings) &&
+        index !== this.manualChapterSeek &&
+        index !== this.skippedChapter &&
+        !this.dismissedAutoSkips.has(index);
+      this.chapterSkip = { index, kind, label: skipLabel(kind), auto: false };
+      if (!auto) return;
+      // Only at the chapter's own start: a late sample must not jump.
+      if (position - chapter.time > 3) return;
+      this.chapterSkip = { index, kind, label: skipLabel(kind), auto: true };
+      void this.skipChapter();
+      return;
+    }
+    // Not inside a skippable chapter: offer the next one early, while there
+    // is still time to jump over it before it starts (or to keep it, when
+    // its automatic skip was announced below and then dismissed).
+    const upcoming = upcomingSkipChapter(this.chapters, position);
+    if (
+      !upcoming ||
+      upcoming.index === this.manualChapterSeek ||
+      upcoming.index === this.skippedChapter ||
+      chapterEndTime(this.chapters, upcoming.index, this.duration) === null
+    ) {
       this.chapterSkip = null;
       return;
     }
-    const auto =
-      (kind === "intro" && this.settings.skipIntro) ||
-      (kind === "recap" && this.settings.skipRecap) ||
-      (kind === "credits" && this.settings.skipCredits);
-    this.chapterSkip = { index, kind, label: skipLabel(kind), auto: false };
-    if (!auto) return;
-    if (index === this.manualChapterSeek) return;
-    if (index === this.skippedChapter) return;
-    // Only at the chapter's own start: a late sample must not jump.
-    if (position - chapter.time > 3) return;
-    this.chapterSkip = { index, kind, label: skipLabel(kind), auto: true };
-    void this.skipChapter();
+    this.chapterSkip = {
+      index: upcoming.index,
+      kind: upcoming.kind,
+      label: skipLabel(upcoming.kind),
+      auto: false,
+      upcoming: true,
+    };
+    // Earlier toast timing: an automatic skip is announced while the lead
+    // window is open, not after it has already jumped. "Play it" keeps the
+    // chapter; the button above the dock offers the same jump by hand.
+    if (
+      autoSkipEnabled(upcoming.kind, this.settings) &&
+      !this.announcedSkips.has(upcoming.index) &&
+      !this.dismissedAutoSkips.has(upcoming.index)
+    ) {
+      this.announcedSkips.add(upcoming.index);
+      const word = kindWord(upcoming.kind);
+      const inSeconds = Math.max(1, Math.round(upcoming.chapter.time - position));
+      notify(`Skipping ${word} in ${inSeconds} s`, {
+        ms: SKIP_LEAD_SECONDS * 1000 + 1500,
+        action: {
+          label: "Play it",
+          run: () => {
+            this.dismissedAutoSkips.add(upcoming.index);
+          },
+        },
+      });
+    }
   }
 
   async seekBy(delta: number) {
@@ -1689,6 +1776,119 @@ class Player {
   async playNextNow() {
     const target = nextIndex(this.queueState, false);
     if (target !== null) await this.playIndex(target);
+  }
+
+  /** Play the queue entry at this position (the queue panel's Play button). */
+  async playQueueIndex(index: number) {
+    if (index < 0 || index >= this.queue.length) return;
+    await this.playIndex(index);
+  }
+
+  /**
+   * Add one video to the play queue, YouTube-style: queued once, at the end
+   * or right after the current video. On an empty queue it starts playing,
+   * like adding the first video to a YouTube queue does.
+   */
+  enqueueItem(item: QueueItem, playNext = false): boolean {
+    const wasEmpty = this.queue.length === 0;
+    const result = insertQueueItem(this.queue, item, this.queueIndex, playNext);
+    if (!result.added) {
+      notify("Already in the queue.", { ms: 1800 });
+      return false;
+    }
+    this.syncStoreFromPlayer();
+    void queueStore.set(result.items.map((entry) => this.queueAddOf(entry)));
+    if (wasEmpty) {
+      void this.playIndex(result.index);
+      return true;
+    }
+    notify(playNext ? `Play next: ${item.name}` : `Added to the queue: ${item.name}`, { ms: 2200 });
+    return true;
+  }
+
+  /** Queue a pasted link or a file path without playing it straight away. */
+  enqueueSource(source: string, playNext = false): boolean {
+    const target = source.trim();
+    if (!target) return false;
+    if (isYouTubeWatchUrl(target)) {
+      return this.enqueueItem({ path: target, name: target, duration: null, kind: "yt" }, playNext);
+    }
+    if (isStreamUrl(target)) {
+      return this.enqueueItem(
+        { path: target, name: baseName(target) || target, duration: null, kind: "url" },
+        playNext,
+      );
+    }
+    return this.enqueueItem(
+      { path: target, name: baseName(target) || target, duration: null, kind: "file" },
+      playNext,
+    );
+  }
+
+  /** Queue the video open in the YouTube view, if it is a watch page. */
+  queueCurrentYouTube(): boolean {
+    if (!this.youtubeOpen || !isYouTubeWatchUrl(this.youtubeUrl)) {
+      notify("Open a YouTube video first, then add it to the queue.", { tone: "warn", ms: 2500 });
+      return false;
+    }
+    return this.enqueueItem({
+      path: this.youtubeUrl,
+      name: this.youtubeTitle || this.youtubeUrl,
+      duration: null,
+      kind: "yt",
+    });
+  }
+
+  removeQueueIndex(index: number) {
+    if (index < 0 || index >= this.queue.length) return;
+    this.syncStoreFromPlayer();
+    void queueStore.removeAt(index);
+  }
+
+  moveQueueIndex(from: number, to: number) {
+    if (from === to) return;
+    this.syncStoreFromPlayer();
+    void queueStore.reorder(from, to);
+  }
+
+  /** Move a queued video to right after the current one ("Play next"). */
+  playNextQueueIndex(index: number) {
+    if (index === this.queueIndex || this.queueIndex < 0) return;
+    // Destination in after-removal coordinates (moveToPlayNext's rule):
+    // removing an earlier video shifts the current one down by one.
+    const to = index < this.queueIndex ? this.queueIndex : this.queueIndex + 1;
+    this.syncStoreFromPlayer();
+    void queueStore.reorder(index, to);
+  }
+
+  clearQueue() {
+    const current = this.queueIndex >= 0 ? this.queue[this.queueIndex] : undefined;
+    if (current) {
+      this.syncStoreFromPlayer();
+      void queueStore.set([this.queueAddOf(current)]);
+    } else {
+      this.queue = [];
+      this.queueIndex = -1;
+      if (!this.queueHydrated) {
+        // The pre-hydration empty state must not overwrite the saved queue.
+        this.saveQueueSnapshot();
+      } else {
+        void queueStore.set([]);
+      }
+    }
+    notify("Queue cleared. Only the playing video is left.", { ms: 1800 });
+  }
+
+  sortQueueNaturally() {
+    this.syncStoreFromPlayer();
+    void queueStore.sortNaturally();
+  }
+
+  /** Replace the queue with a loaded list and play its first video. */
+  async replaceQueue(items: QueueItem[]) {
+    this.failedEntries.clear();
+    await queueStore.set(items.map((item) => this.queueAddOf(item)));
+    if (items.length) await this.playIndex(0);
   }
 
   cancelCountdown() {
@@ -1930,23 +2130,25 @@ class Player {
     }
   }
 
-  async addSubtitle(path: string) {
+  async addSubtitle(path: string): Promise<boolean> {
     await api.flushResume().catch(() => undefined);
     const before = this.tracks.filter((track) => track.type === "sub").length;
     try {
       await mpv("sub-add", [path, "select"]);
     } catch {
       notify("That file is not a subtitle.", { tone: "warn", ms: 3000 });
-      return;
+      return false;
     }
     await new Promise((resolve) => setTimeout(resolve, 150));
     await this.refreshTracks();
     const after = this.tracks.filter((track) => track.type === "sub").length;
     if (after <= before) {
       notify("That file is not a subtitle.", { tone: "warn", ms: 3000 });
+      return false;
     } else {
       notify(`Subtitle added: ${baseName(path)}`, { ms: 1800 });
       await this.restoreTimingForPair();
+      return true;
     }
   }
 
@@ -2239,13 +2441,111 @@ class Player {
       .catch(() => undefined);
   }
 
+  /**
+   * Load the persisted queue once, before the first snapshot write. A queue
+   * set explicitly in the meantime (e.g. an explicit startup file) wins over
+   * the saved one and is written only after this read settles. The load goes
+   * through the queue store (r2), so the panel, playback and SQLite share
+   * one ordered list; the store adapter applies the loaded rows here.
+   */
+  async hydrateQueue(): Promise<void> {
+    if (this.queueHydrated) return;
+    if (!this.queueHydration) {
+      this.queueHydration = (async () => {
+        try {
+          await queueStore.load();
+        } catch {
+          // No saved queue to restore; explicit writes are still allowed.
+        } finally {
+          this.queueHydrated = true;
+          this.queueHydration = null;
+          if (this.deferredQueue) {
+            // An explicit queue was set before the read settled: it wins
+            // over the saved one the store just applied, and the pending
+            // snapshot below writes it back.
+            const deferred = this.deferredQueue;
+            this.deferredQueue = null;
+            this.queue = deferred.items;
+            this.queueIndex = deferred.index;
+          } else if (!this.path) {
+            // Nothing is playing at boot: the saved queue is a list to play
+            // from, not a current selection (the store's load defaults its
+            // currentIndex to the first entry).
+            this.queueIndex = -1;
+          }
+          if (this.queueSnapshotPending) {
+            this.queueSnapshotPending = false;
+            this.saveQueueSnapshot();
+          }
+        }
+      })();
+    }
+    return this.queueHydration;
+  }
+
+  /** Ensure the queue store mirrors the live list before a store edit, so
+   * edits operate on the list the panel shows even when the queue was set
+   * directly (a startup file, a test) before hydration read the saved one. */
+  private syncStoreFromPlayer() {
+    const entries = queueStore.state.entries;
+    const same =
+      entries.length === this.queue.length &&
+      entries.every(
+        (entry, index) =>
+          entry.source === this.queue[index].path && entry.title === this.queue[index].name,
+      );
+    if (!same) queueStore.replaceFromPlayback(this.queue, this.queueIndex);
+  }
+
+  private queueAddOf(item: QueueItem): QueueAdd {
+    const add: QueueAdd = { source: item.path, title: item.name };
+    if (item.kind) add.kind = item.kind;
+    if (item.duration !== undefined && item.duration !== null) add.duration = item.duration;
+    return add;
+  }
+
+  /** Mirror the in-memory queue into SQLite via the queue store, so the
+   * saved queue survives a restart and a failed save rolls this list back
+   * to the last persisted order (r2 store semantics). */
+  private saveQueueSnapshot() {
+    if (!this.queueHydrated) {
+      // Before hydration an empty queue is the initial state, not a choice:
+      // never write it over the saved queue. A non-empty explicit queue is
+      // deferred until the saved queue has been read (see hydrateQueue).
+      if (this.queue.length) {
+        this.queueSnapshotPending = true;
+        this.deferredQueue = { items: this.queue, index: this.queueIndex };
+      }
+      void this.hydrateQueue();
+      return;
+    }
+    if (this.queue.length) {
+      queueStore.replaceFromPlayback(this.queue, this.queueIndex);
+    } else {
+      // replaceFromPlayback does not persist an empty list (the home screen
+      // clears playback without erasing storage), so an explicit clear
+      // goes through set() to persist the empty queue.
+      void queueStore.set([]);
+    }
+  }
+
+  /** Playback kind for a store entry: rows saved before kind/duration were
+   * persisted carry an empty kind, so infer it from the source the way the
+   * pre-r2 hydration did. */
+  private storeEntryKind(entry: QueueStoreEntry): QueueItem["kind"] {
+    if (entry.kind) return entry.kind as QueueItem["kind"];
+    if (isYouTubeWatchUrl(entry.source)) return "yt";
+    if (isStreamUrl(entry.source)) return "url";
+    return entry.kind as QueueItem["kind"];
+  }
+
   /** Apply the queue store's order/current occurrence to the live playback list. */
   applyStoreQueue(entries: QueueStoreEntry[], index: number) {
     this.queue = entries.map((entry) => ({
       path: entry.source,
-      name: entry.title,
+      name: entry.title || entry.source,
       duration: entry.duration ?? null,
-      kind: entry.kind as QueueItem["kind"],
+      kind: this.storeEntryKind(entry),
     }));
     this.queueIndex = index;
     // A queue edit (or its rollback) changes which entry follows the current
@@ -2266,9 +2566,9 @@ class Player {
     if (!same) {
       this.queue = entries.map((entry) => ({
         path: entry.source,
-        name: entry.title,
+        name: entry.title || entry.source,
         duration: entry.duration ?? null,
-        kind: entry.kind as QueueItem["kind"],
+        kind: this.storeEntryKind(entry),
       }));
       this.folder = null;
       this.failedEntries.clear();

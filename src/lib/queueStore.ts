@@ -309,6 +309,18 @@ export class QueueStore {
     await this.enqueuePersist(entries, currentIndex, revision, true);
   }
 
+  /**
+   * Persist `items` as the queue, then export the persisted queue to a
+   * playlist file. If persisting fails (the store rolls back and records
+   * the error) the export is aborted and throws, so the file is never
+   * written from stale SQLite content presented as current.
+   */
+  async setAndSave(items: QueueAdd[], path: string): Promise<number> {
+    await this.set(items);
+    if (this.state.error) throw new Error(this.state.error);
+    return this.save(path);
+  }
+
   /** Replace the queue order optimistically, keeping the playing occurrence selected. */
   async reorder(from: number, to: number): Promise<void> {
     this.ensureBaseline();
@@ -324,6 +336,28 @@ export class QueueStore {
     this.emit({ ...this.state, entries: moved, currentIndex, error: null });
     this.adapter?.replace(moved, currentIndex);
     await this.enqueuePersist(moved, currentIndex, revision, true);
+  }
+
+  /** Remove one occurrence optimistically, keeping the playing occurrence
+   * selected (the next entry takes the slot when the playing one is
+   * removed), and persist with rollback on failure. */
+  async removeAt(index: number): Promise<void> {
+    this.ensureBaseline();
+    const before = this.state.entries;
+    if (index < 0 || index >= before.length) return;
+    const playing = this.currentUid(before, this.state.currentIndex);
+    const entries = before
+      .filter((_, position) => position !== index)
+      .map((entry, position) => ({ ...entry, position }));
+    let currentIndex = this.state.currentIndex < 0 ? -1 : this.indexOfUid(entries, playing);
+    if (currentIndex < 0 && this.state.currentIndex >= 0) {
+      currentIndex = entries.length ? Math.min(index, entries.length - 1) : -1;
+    }
+    this.revision += 1;
+    const revision = this.revision;
+    this.emit({ ...this.state, entries, currentIndex, error: null });
+    this.adapter?.replace(entries, currentIndex);
+    await this.enqueuePersist(entries, currentIndex, revision, true);
   }
 
   /** Sort the current queue naturally and persist the new order. */

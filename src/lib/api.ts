@@ -71,6 +71,10 @@ export interface LibraryRow {
   size: number;
   fileTime: number;
   added: number;
+  /** Watched status from play history (played to the last 5%). */
+  watched: boolean;
+  /** Fraction watched, 0..=1; 0 when never played. */
+  progress: number;
 }
 
 export interface LibraryPage {

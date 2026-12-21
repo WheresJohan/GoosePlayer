@@ -1,51 +1,55 @@
 <script lang="ts">
   /**
-   * G1 — Play queue panel.
-   * Shows the SQLite-backed queue, supports drag-and-drop and keyboard
-   * reordering (Alt+ArrowUp / Alt+ArrowDown), and saves/loads m3u playlists.
-   *
-   * Styling uses only existing tokens from app.css (btn, input, list, section).
+   * Play queue panel, in the shape of YouTube's queue: the playing video is
+   * marked "Now playing", everything after it is "Up next", and each video
+   * can be played now, played next, moved or removed. The panel edits the
+   * player's own queue, so the next video, the end-of-file countdown and
+   * Save/Load all act on the same list.
    */
   import { onMount } from "svelte";
+  import { player } from "../lib/player.svelte";
   import { queueStore } from "../lib/queueStore";
-  import type { QueueStoreEntry } from "../lib/queueStore";
+  import { isYouTubeWatchUrl } from "../lib/queue";
+  import { formatTime } from "../lib/format";
+  import { isStreamUrl, type QueueItem } from "../lib/types";
 
-  let { onplay = (index: number) => undefined, onclose = () => undefined }: {
-    onplay?: (index: number) => void;
+  // Playing from the panel goes through the queue index, so the rest of
+  // the queue stays queued behind the video that starts. `onplay` is the
+  // r2 store-driven contract (the queue store plays the occurrence); when
+  // the host does not provide it, the panel plays through the player.
+  let { onplay = undefined, onclose = () => undefined }: {
+    onplay?: (index: number) => void | Promise<void>;
     onclose?: () => void;
   } = $props();
 
-  let busy = $state(false);
   let status = $state("");
+  let busy = $state(false);
+  // r2: a failed queue save rolls the store (and this list, through the
+  // player adapter) back and surfaces its error here.
+  let storeError = $state("");
 
-  // The store is a plain TS object (also used in unit tests), so the panel
-  // subscribes to it instead of relying on rune reactivity.
-  let entries = $state<QueueStoreEntry[]>([]);
-  let currentIndex = $state(-1);
-  let error = $state("");
+  onMount(() =>
+    queueStore.subscribe((state) => {
+      storeError = state.error ?? "";
+    }),
+  );
 
-  onMount(() => {
-    const stop = queueStore.subscribe((state) => {
-      entries = state.entries;
-      busy = state.loading;
-      currentIndex = state.currentIndex;
-      error = state.error ?? "";
-    });
-    void refresh();
-    return stop;
-  });
+  function kindLabel(item: QueueItem): string {
+    if (item.kind === "yt" || isYouTubeWatchUrl(item.path)) return "YouTube";
+    if (item.kind === "url" || isStreamUrl(item.path)) return "Link";
+    return "Video";
+  }
 
-  async function refresh() {
-    busy = true;
-    await queueStore.load();
-    busy = false;
-    status = "";
+  function playAt(index: number) {
+    onclose();
+    if (onplay) void onplay(index);
+    else void player.playQueueIndex(index);
   }
 
   function onKeydown(event: KeyboardEvent, index: number) {
     if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
       event.preventDefault();
-      void queueStore.reorder(index, event.key === "ArrowUp" ? index - 1 : index + 1);
+      player.moveQueueIndex(index, event.key === "ArrowUp" ? index - 1 : index + 1);
     }
   }
 
@@ -59,17 +63,24 @@
     const raw = event.dataTransfer?.getData("text/plain");
     if (raw === undefined || raw === "") return;
     const from = Number(raw);
-    if (Number.isFinite(from)) void queueStore.reorder(from, index);
+    if (Number.isFinite(from)) player.moveQueueIndex(from, index);
+  }
+
+  function addLink() {
+    const source = window.prompt("Paste a video link or file path to queue:");
+    if (!source?.trim()) return;
+    player.enqueueSource(source);
   }
 
   async function pickSave() {
-    // The dialog plugin is used elsewhere in the app; this panel reports the
-    // chosen path to the host which can wrap it with plugin-dialog.
     const path = window.prompt("Save queue as .m3u8 file (full path):", "queue.m3u8");
     if (!path) return;
     busy = true;
     try {
-      const count = await queueStore.save(path);
+      // Export the captured current queue; setAndSave aborts before saving
+      // if persisting it fails, so stale saved entries cannot be exported.
+      const captured = player.queue.map((item) => ({ source: item.path, title: item.name }));
+      const count = await queueStore.setAndSave(captured, path);
       status = `Saved ${count} entries to ${path}`;
     } catch {
       status = queueStore.state.error ?? "Could not save the queue.";
@@ -83,6 +94,18 @@
     busy = true;
     try {
       const count = await queueStore.loadPlaylist(path, true);
+      const items: QueueItem[] = queueStore.state.entries.map((entry) => ({
+        path: entry.source,
+        name: entry.title || entry.source,
+        duration: null,
+        kind: isYouTubeWatchUrl(entry.source)
+          ? "yt"
+          : isStreamUrl(entry.source)
+            ? "url"
+            : "file",
+      }));
+      onclose();
+      void player.replaceQueue(items);
       status = `Loaded ${count} entries`;
     } catch {
       status = queueStore.state.error ?? "Could not load the playlist.";
@@ -93,26 +116,56 @@
 
 <section class="queue-panel" aria-label="Play queue">
   <header class="queue-header">
-    <h2>Play queue</h2>
+    <div>
+      <h2>Up next</h2>
+      <p class="queue-count">
+        {player.queue.length === 0
+          ? "Nothing queued"
+          : player.queue.length === 1
+            ? "1 video"
+            : `${player.queue.length} videos`}
+      </p>
+    </div>
     <button class="btn small ghost" onclick={onclose} aria-label="Close queue panel">Close</button>
   </header>
 
   {#if status}
     <p class="queue-status" role="status">{status}</p>
   {/if}
-  {#if error}
-    <p class="queue-status error" role="alert">{error}</p>
+  {#if storeError}
+    <p class="queue-status error" role="alert">{storeError}</p>
   {/if}
 
   <div class="button-row" role="group" aria-label="Queue actions">
-    <button class="btn small" onclick={() => void refresh()} disabled={busy}>Refresh</button>
-    <button class="btn small" onclick={() => void queueStore.sortNaturally()} disabled={busy || entries.length < 2}>Natural sort</button>
-    <button class="btn small" onclick={() => void pickSave()} disabled={busy || entries.length === 0}>Save…</button>
+    <button
+      class="btn small"
+      onclick={() => player.patchSettings({ autoplayNext: !player.settings.autoplayNext })}
+      aria-pressed={player.settings.autoplayNext}
+      title="Play the next queued video when this one ends"
+    >
+      Autoplay {player.settings.autoplayNext ? "on" : "off"}
+    </button>
+    {#if player.youtubeOpen && isYouTubeWatchUrl(player.youtubeUrl)}
+      <button class="btn small" onclick={() => player.queueCurrentYouTube()}>Add this YouTube video</button>
+    {/if}
+    <button class="btn small" onclick={addLink}>Add link…</button>
+    <button class="btn small" onclick={() => player.sortQueueNaturally()} disabled={busy || player.queue.length < 2}>Natural sort</button>
+    <button class="btn small" onclick={() => void pickSave()} disabled={busy || player.queue.length === 0}>Save…</button>
     <button class="btn small" onclick={() => void pickLoad()} disabled={busy}>Load…</button>
+    <button
+      class="btn small ghost"
+      onclick={() => player.clearQueue()}
+      disabled={busy || player.queue.length === 0 || (player.queue.length === 1 && player.queueIndex === 0)}
+    >
+      Clear
+    </button>
   </div>
 
-  {#if entries.length === 0}
-    <p class="queue-empty">The queue is empty. Open a file or folder to fill it.</p>
+  {#if player.queue.length === 0}
+    <p class="queue-empty">
+      The queue is empty. Open a file or folder to fill it, paste a link with “Add link…”, or
+      queue the YouTube video you are watching.
+    </p>
   {:else}
     <ul
       class="queue-list"
@@ -125,43 +178,71 @@
         if (li) onKeydown(event, Number(li.dataset.index));
       }}
     >
-      {#each entries as entry, index (entry.uid ?? entry.id)}
+      {#each player.queue as item, index (item.path + "@" + index)}
+        {@const current = index === player.queueIndex}
         <li
-          id={`queue-item-${entry.uid ?? entry.id}`}
+          id={`queue-item-${index}`}
           class="queue-item"
-          class:playing={index === currentIndex}
+          class:current
           draggable="true"
           role="option"
-          aria-selected={index === currentIndex}
+          aria-selected={current}
           data-index={index}
-          aria-label={`Queue item ${index + 1}: ${entry.title || entry.source}. Use Alt plus Up or Down to reorder.`}
+          aria-label={`Queue item ${index + 1}: ${item.name}. ${current ? "Now playing." : ""} Use Alt plus Up or Down to reorder.`}
           ondragstart={(event) => onDragStart(event, index)}
           ondragover={(event) => event.preventDefault()}
           ondrop={(event) => onDrop(event, index)}
-          ondblclick={() => onplay(index)}
+          ondblclick={() => playAt(index)}
         >
-          <span class="queue-index" aria-hidden="true">{index + 1}</span>
-          <span class="queue-title" title={entry.source}>{entry.title || entry.source}</span>
-          <span class="queue-controls" role="group" aria-label={`Move ${entry.title || entry.source}`}>
+          <span class="queue-index" aria-hidden="true">{current ? "▶" : index + 1}</span>
+          <span class="queue-main">
+            <span class="queue-title" title={item.path}>{item.name}</span>
+            <span class="queue-sub">
+              {#if current}<span class="queue-now">Now playing</span> · {/if}{kindLabel(item)}{#if item.duration != null && item.duration > 0}
+                · {formatTime(item.duration)}{/if}
+            </span>
+          </span>
+          <span class="queue-controls" role="group" aria-label={`Actions for ${item.name}`}>
             <button
               class="btn small ghost"
-              aria-label={`Move ${entry.title || entry.source} up`}
-              onclick={() => void queueStore.moveUp(index)}
+              aria-label={`Play ${item.name} now`}
+              title="Play now"
+              onclick={() => playAt(index)}
+              disabled={current}
+            >▶</button>
+            <button
+              class="btn small ghost"
+              aria-label={`Play ${item.name} next`}
+              title="Play next"
+              onclick={() => player.playNextQueueIndex(index)}
+              disabled={current || player.queueIndex < 0}
+            >Next</button>
+            <button
+              class="btn small ghost"
+              aria-label={`Move ${item.name} up`}
+              onclick={() => player.moveQueueIndex(index, index - 1)}
               disabled={index === 0}
             >↑</button>
             <button
               class="btn small ghost"
-              aria-label={`Move ${entry.title || entry.source} down`}
-              onclick={() => void queueStore.moveDown(index)}
-              disabled={index === entries.length - 1}
+              aria-label={`Move ${item.name} down`}
+              onclick={() => player.moveQueueIndex(index, index + 1)}
+              disabled={index === player.queue.length - 1}
             >↓</button>
+            <button
+              class="btn small ghost"
+              aria-label={`Remove ${item.name} from the queue`}
+              title="Remove from queue"
+              onclick={() => player.removeQueueIndex(index)}
+              disabled={current}
+            >×</button>
           </span>
         </li>
       {/each}
     </ul>
   {/if}
 
-  <p class="queue-hint">Drag an item to reorder, or focus one and press Alt+↑ / Alt+↓.</p>
+  <p class="queue-hint">Drag an item to reorder, or focus one and press Alt+↑ / Alt+↓. “Next” plays a video right after this one.</p>
 </section>
 
 <style>
@@ -171,7 +252,7 @@
   }
   .queue-header {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     margin-bottom: 10px;
   }
@@ -179,6 +260,11 @@
     margin: 0;
     font-size: 15px;
     font-weight: 650;
+  }
+  .queue-count {
+    margin: 2px 0 0;
+    color: var(--muted);
+    font-size: 12px;
   }
   .queue-list {
     list-style: none;
@@ -198,13 +284,13 @@
     background: var(--panel-2);
     cursor: grab;
   }
+  .queue-item.current {
+    border-color: var(--accent);
+    background: var(--panel);
+  }
   .queue-item:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
-  }
-  .queue-item.playing {
-    border-color: var(--accent);
-    background: var(--accent-soft);
   }
   .queue-index {
     color: var(--muted);
@@ -213,12 +299,29 @@
     text-align: right;
     font-variant-numeric: tabular-nums;
   }
-  .queue-title {
+  .queue-item.current .queue-index {
+    color: var(--accent);
+  }
+  .queue-main {
     flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+  .queue-title {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     font-size: 13px;
+  }
+  .queue-sub {
+    color: var(--muted);
+    font-size: 11.5px;
+  }
+  .queue-now {
+    color: var(--accent);
+    font-weight: 650;
   }
   .queue-controls {
     display: flex;

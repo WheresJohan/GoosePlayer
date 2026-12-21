@@ -1,3 +1,41 @@
+; Explorer can keep the r2 image for an unchanged exe path. Give default
+; shortcuts a distinct icon path, preserving user icons and other properties.
+!macro RefreshGooseIcon name link
+  ${If} ${FileExists} "${link}"
+    !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+    ${If} $0 P<> 0
+      ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}", .r1)'
+      ${If} $1 P<> 0
+        ${IPersistFile::Load} $1 '("${link}", ${STGM_READWRITE}).r2'
+        ${IfThen} $2 != 0 ${|} Goto release_${name} ${|}
+        ${IShellLink::GetPath} $0 '(.r3, ${NSIS_MAX_STRLEN}, 0, ${SLGP_RAWPATH}).r2'
+        ${IfThen} $2 != 0 ${|} Goto release_${name} ${|}
+        ${IfThen} $3 != "$INSTDIR\${MAINBINARYNAME}.exe" ${|} Goto release_${name} ${|}
+        ${IShellLink::GetIconLocation} $0 '(.r3, ${NSIS_MAX_STRLEN}, .r4).r2'
+        ${IfThen} $2 != 0 ${|} Goto release_${name} ${|}
+        ${IfThen} $3 != "" ${|} Goto release_${name} ${|}
+        ${IfThen} $4 != 0 ${|} Goto release_${name} ${|}
+
+        ${IShellLink::SetIconLocation} $0 '("$INSTDIR\gooseplayer-outline.ico", 0).r2'
+        ${IfThen} $2 != 0 ${|} Goto release_${name} ${|}
+        ${IPersistFile::Save} $1 '("${link}", 1).r2'
+        ${If} $2 = 0
+          ; SHCNE_UPDATEITEM, SHCNF_PATHW: refresh just this shortcut.
+          System::Call 'shell32::SHChangeNotify(i 0x2000, i 0x5, w "${link}", p 0)'
+        ${EndIf}
+        release_${name}:
+        ${IUnknown::Release} $1 ""
+      ${EndIf}
+      ${IUnknown::Release} $0 ""
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_POSTINSTALL
+  !insertmacro RefreshGooseIcon desktop "$DESKTOP\${PRODUCTNAME}.lnk"
+  !insertmacro RefreshGooseIcon startmenu "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+!macroend
+
 ; Runs at the end of the uninstaller, never during an update.
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1

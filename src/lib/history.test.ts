@@ -143,6 +143,34 @@ describe("queue store", () => {
     expect(store.state.error).toContain("db locked");
   });
 
+  it("exports the captured current queue only after persisting it", async () => {
+    const store = new QueueStore();
+    invoke.mockResolvedValueOnce([entry(1, "new", "New", 0)]);
+    invoke.mockResolvedValueOnce({ path: "queue.m3u8", count: 1 });
+
+    await expect(store.setAndSave([{ source: "new", title: "New" }], "queue.m3u8")).resolves.toBe(1);
+
+    expect(invoke.mock.calls.map(([command]) => command)).toEqual(["queue_set", "queue_save"]);
+    expect(invoke).toHaveBeenCalledWith("queue_set", { items: [{ source: "new", title: "New" }] });
+  });
+
+  it("aborts the export when persisting the current queue fails, so stale entries are not exported", async () => {
+    const store = new QueueStore();
+    const stale = [entry(1, "stale", "Stale", 0)];
+    store.state = { entries: stale, currentIndex: -1, loading: false, error: null };
+    invoke.mockRejectedValueOnce(new Error("db locked"));
+
+    await expect(
+      store.setAndSave([{ source: "current", title: "Current" }], "queue.m3u8"),
+    ).rejects.toThrow("db locked");
+
+    // queue_save was never reached: the stale persisted entries stay unsaved
+    // as "current", and the failure is surfaced instead of swallowed.
+    expect(invoke).not.toHaveBeenCalledWith("queue_save", expect.anything());
+    expect(store.state.entries.map((e) => e.source)).toEqual(["stale"]);
+    expect(store.state.error).toContain("db locked");
+  });
+
   it("saves and loads a playlist", async () => {
     const store = new QueueStore();
     invoke.mockResolvedValueOnce({ path: "queue.m3u8", count: 3 });

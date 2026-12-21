@@ -15,11 +15,16 @@
     abA: number | null;
     abB: number | null;
     subtitleActive: boolean;
+    hasNext?: boolean;
     visible: boolean;
     dockPosition?: "bottom" | "top";
     dockOpacity?: number;
     dockScale?: number;
     onPlay: () => void;
+    onPrevFile?: () => void;
+    onNextFile?: () => void;
+    onBack?: () => void;
+    onForward?: () => void;
     onSeek: (seconds: number) => void;
     onTime: () => void;
     onVolume: () => void;
@@ -40,11 +45,16 @@
     abA,
     abB,
     subtitleActive,
+    hasNext = false,
     visible,
     dockPosition = "bottom",
     dockOpacity = 1,
     dockScale = 1,
     onPlay,
+    onPrevFile,
+    onNextFile,
+    onBack,
+    onForward,
     onSeek,
     onTime,
     onVolume,
@@ -58,9 +68,35 @@
 </script>
 
 <div class="dock" class:hidden={!visible} class:top={dockPosition === "top"} style={`--dock-opacity:${dockOpacity};--dock-scale:${dockScale}`} data-ui role="toolbar" tabindex="-1" aria-label="Playback controls" onpointerenter={() => onHover(true)} onpointerleave={() => onHover(false)}>
-  <button class="icon-btn play" onclick={onPlay} aria-label={paused ? "Play" : "Pause"} title={paused ? "Play (Space)" : "Pause (Space)"}>
+  {#if onPrevFile}
+    <button class="icon-btn" onclick={onPrevFile} aria-label="Previous file" title="Previous file (P)">
+      <span class="flip-x"><Icon name="skip" size={20} /></span>
+    </button>
+  {/if}
+
+  {#if onBack}
+    <button class="icon-btn seek-btn" onclick={onBack} disabled={live} aria-label="Back 10 seconds" title="Back 10 seconds (J)">
+      <Icon name="reset" size={20} />
+      <span class="seek-seconds" aria-hidden="true">10</span>
+    </button>
+  {/if}
+
+  <button class="play-button" onclick={onPlay} aria-label={paused ? "Play" : "Pause"} title={paused ? "Play (Space)" : "Pause (Space)"}>
     <Icon name={paused ? "play" : "pause"} size={22} />
   </button>
+
+  {#if onForward}
+    <button class="icon-btn seek-btn" onclick={onForward} disabled={live} aria-label="Forward 10 seconds" title="Forward 10 seconds (L)">
+      <span class="flip-x"><Icon name="reset" size={20} /></span>
+      <span class="seek-seconds" aria-hidden="true">10</span>
+    </button>
+  {/if}
+
+  {#if onNextFile}
+    <button class="icon-btn" onclick={onNextFile} disabled={!hasNext} aria-label="Next file" title="Next file (N)">
+      <Icon name="skip" size={20} />
+    </button>
+  {/if}
 
   <button class="time-btn" onclick={onTime} aria-label={live ? "Live stream" : "Current time and duration. Click to go to a time."} title={live ? "Live" : "Go to time (Ctrl+G)"}>
     {#if live}
@@ -90,3 +126,26 @@
     <Icon name="fullscreen" size={21} />
   </button>
 </div>
+
+<style>
+  /* The skip icon points right (next); the previous-file button mirrors it. */
+  .flip-x {
+    display: inline-flex;
+    transform: scaleX(-1);
+  }
+
+  .seek-btn {
+    position: relative;
+  }
+
+  .seek-seconds {
+    position: absolute;
+    left: 50%;
+    top: 58%;
+    transform: translate(-50%, -50%);
+    font-size: 8px;
+    font-weight: 700;
+    line-height: 1;
+    pointer-events: none;
+  }
+</style>

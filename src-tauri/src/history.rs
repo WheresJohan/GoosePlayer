@@ -35,7 +35,13 @@ const IN_PROGRESS_WHERE: &str =
 /// Schema version. Bump when the DDL below changes; `init_schema` migrates.
 /// v2 (H3) adds the video library's `library` table; v3 adds the TMDB fetch
 /// time, so a match older than TMDB's six-month cache limit is asked again.
-pub const SCHEMA_VERSION: i32 = 4;
+/// v5 reconciles the two independent v4s: the 0.8.1 candidate's
+/// `library.source_key` (the path normalised by Rust `source_key`, the same
+/// function history rows are keyed with, persisted so the watched join never
+/// depends on SQLite's ASCII-only `lower()`) and 0.8.0 r2's queue
+/// `kind`/`duration` columns. Migrating to v5 adds whichever columns a
+/// v3, candidate-v4 or r2-v4 database still lacks (every step guarded).
+pub const SCHEMA_VERSION: i32 = 5;
 
 /// The last slice of an item that counts as finished, as a fraction of its
 /// duration. A fixed number of seconds would mark a short clip (say 20 s) as
@@ -203,6 +209,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE TABLE IF NOT EXISTS library (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             path TEXT NOT NULL UNIQUE,
+            source_key TEXT NOT NULL DEFAULT '',
             title TEXT NOT NULL,
             kind TEXT NOT NULL DEFAULT 'other',
             year INTEGER,
@@ -229,6 +236,11 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     if version < SCHEMA_VERSION {
         migrate(conn, version, SCHEMA_VERSION)?;
     }
+    // Rows written before v4 (or by an older build after a downgrade) carry
+    // an empty key; refill them with the Rust normalisation on every open.
+    // The scan touches only empty keys, so a migrated database costs one
+    // indexed-by-default-empty lookup.
+    backfill_library_source_keys(conn)?;
     Ok(())
 }
 
@@ -242,6 +254,28 @@ fn migrate(conn: &Connection, from: i32, to: i32) -> Result<(), String> {
         // H3.1: v2 only adds the library table, which the DDL above has
         // already created with `IF NOT EXISTS`. Nothing is dropped or
         // rewritten, so an older database keeps every row it had.
+    }
+    if from < 5 && to >= 5 {
+        // v5: the persisted Rust-normalised path key (see `source_key`).
+        // SQLite `lower()` folds ASCII only, so the history join could never
+        // match a path with an uppercase non-ASCII letter (`É`, `İ`, …).
+        // The column starts empty and `backfill_library_source_keys` fills
+        // it in Rust right after the migration (and on later opens for any
+        // row an older build left empty).
+        let has_column: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('library') WHERE name = 'source_key'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("Could not read the library columns: {e}"))?;
+        if has_column == 0 {
+            conn.execute(
+                "ALTER TABLE library ADD COLUMN source_key TEXT NOT NULL DEFAULT ''",
+                [],
+            )
+            .map_err(|e| format!("Could not add the library source key: {e}"))?;
+        }
     }
     if from < 3 && to >= 3 {
         // v3: the TMDB fetch time on a library row. A v2 table made by
@@ -262,8 +296,8 @@ fn migrate(conn: &Connection, from: i32, to: i32) -> Result<(), String> {
             .map_err(|e| format!("Could not add the TMDB fetch time: {e}"))?;
         }
     }
-    if from < 4 && to >= 4 {
-        // v4: queue entries keep playback kind/duration so a cold load can
+    if from < 5 && to >= 5 {
+        // v5: queue entries keep playback kind/duration so a cold load can
         // reconstruct helper-backed entries. Older rows read as empty/None.
         for (name, ddl) in [
             ("kind", "ALTER TABLE queue ADD COLUMN kind TEXT NOT NULL DEFAULT ''"),
@@ -406,9 +440,22 @@ pub fn in_progress(conn: &Connection, limit: i64) -> Result<Vec<HistoryEntry>, S
     Ok(out)
 }
 
+/// A literal "contains" pattern for `LIKE ... ESCAPE '\'`: the escape
+/// character itself is escaped first, then `%` and `_`, so a Windows path
+/// such as `D:\Movies\A.mkv` matches literally instead of treating each
+/// backslash as an escape for the next character (review #22).
+pub fn like_contains_pattern(query: &str) -> String {
+    let escaped = query
+        .trim()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
 /// Case-insensitive search over title and source.
 pub fn search(conn: &Connection, query: &str, limit: i64) -> Result<Vec<HistoryEntry>, String> {
-    let pattern = format!("%{}%", query.trim().replace('%', "\\%").replace('_', "\\_"));
+    let pattern = like_contains_pattern(query);
     let mut stmt = conn
         .prepare(
             "SELECT id, source, title, kind, position, duration, updated
@@ -988,9 +1035,33 @@ pub struct LibraryRow {
     pub size: i64,
     pub file_time: i64,
     pub added: i64,
+    /// Watched status from play history: true once the file was played to
+    /// its last `END_FRACTION` (the same end rule as resume and the
+    /// Continue watching row).
+    pub watched: bool,
+    /// Fraction watched (0..=1) from play history; 0 when never played.
+    pub progress: f64,
+}
+
+/// The watched status of one history position: `(watched, progress)`.
+fn watch_state(position: Option<f64>, duration: Option<f64>) -> (bool, f64) {
+    let (Some(position), Some(duration)) = (position, duration) else {
+        return (false, 0.0);
+    };
+    if duration <= 0.0 || position <= 0.0 || !position.is_finite() || !duration.is_finite() {
+        return (false, 0.0);
+    }
+    let fraction = (position / duration).clamp(0.0, 1.0);
+    (fraction >= 1.0 - END_FRACTION, fraction)
 }
 
 fn library_from_row(row: &Row<'_>) -> Result<LibraryRow, rusqlite::Error> {
+    // List queries join the history table under the `hist_*` aliases; a
+    // plain by-id lookup has no such columns and simply reports unwatched.
+    let (watched, progress) = watch_state(
+        row.get("hist_position").unwrap_or(None),
+        row.get("hist_duration").unwrap_or(None),
+    );
     Ok(LibraryRow {
         id: row.get("id")?,
         path: row.get("path")?,
@@ -1002,10 +1073,20 @@ fn library_from_row(row: &Row<'_>) -> Result<LibraryRow, rusqlite::Error> {
         size: row.get("size")?,
         file_time: row.get("file_time")?,
         added: row.get("added")?,
+        watched,
+        progress,
     })
 }
 
 /// G4.2: one file enters the table, or its row is brought up to date.
+///
+/// Review #11: a row that already carries a confirmed TMDB match keeps its
+/// corrected title, year, kind and poster while the file itself is
+/// unchanged (same size and same file time), so a rescan never overwrites
+/// a manual correction with the filename-derived values. A file whose
+/// size or file time moved counts as replaced under the same name: its
+/// match is cleared and the parsed values return, ready to be matched
+/// again.
 pub fn library_upsert(
     conn: &Connection,
     path: &str,
@@ -1015,17 +1096,46 @@ pub fn library_upsert(
     size: u64,
     file_time: i64,
 ) -> Result<i64, String> {
+    // `unchanged` is true only for a matched row describing the very same
+    // file contents (size and write time both equal).
+    // `source_key` is the Rust `source_key` normalisation — the exact key
+    // history rows carry — persisted so `library_rows` joins on equality
+    // instead of SQLite `lower()`, which folds ASCII only and so missed
+    // paths with uppercase non-ASCII letters.
     conn.execute(
-        "INSERT INTO library(path, title, kind, year, size, file_time, added)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO library(path, source_key, title, kind, year, size, file_time, added)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(path) DO UPDATE SET
-             title = excluded.title,
-             kind = excluded.kind,
-             year = excluded.year,
+             source_key = excluded.source_key,
+             title = CASE WHEN library.tmdb_id IS NOT NULL
+                               AND library.size = excluded.size
+                               AND library.file_time = excluded.file_time
+                          THEN library.title ELSE excluded.title END,
+             kind = CASE WHEN library.tmdb_id IS NOT NULL
+                               AND library.size = excluded.size
+                               AND library.file_time = excluded.file_time
+                         THEN library.kind ELSE excluded.kind END,
+             year = CASE WHEN library.tmdb_id IS NOT NULL
+                               AND library.size = excluded.size
+                               AND library.file_time = excluded.file_time
+                         THEN library.year ELSE excluded.year END,
+             tmdb_id = CASE WHEN library.tmdb_id IS NULL
+                                 OR library.size = excluded.size
+                                   AND library.file_time = excluded.file_time
+                            THEN library.tmdb_id ELSE NULL END,
+             poster = CASE WHEN library.tmdb_id IS NULL
+                                OR library.size = excluded.size
+                                  AND library.file_time = excluded.file_time
+                           THEN library.poster ELSE '' END,
+             tmdb_fetched_at = CASE WHEN library.tmdb_id IS NULL
+                                         OR library.size = excluded.size
+                                           AND library.file_time = excluded.file_time
+                                    THEN library.tmdb_fetched_at ELSE 0 END,
              size = excluded.size,
              file_time = excluded.file_time",
         params![
             path,
+            source_key(path),
             title,
             kind,
             year,
@@ -1086,6 +1196,263 @@ pub fn library_set_match(
     Ok(())
 }
 
+/// Refill `library.source_key` for rows that carry an empty one. The key is
+/// computed by the Rust `source_key` — the same normalisation history rows
+/// use — because SQL cannot reproduce it (`lower()` is ASCII-only, and
+/// Rust's full Unicode case folding maps e.g. `İ` to `i` + combining dot).
+/// Rows are updated inside one `BEGIN IMMEDIATE` transaction; two processes
+/// backfilling at once serialise on the write lock and compute the same
+/// keys, so the result is identical either way.
+pub fn backfill_library_source_keys(conn: &Connection) -> Result<usize, String> {
+    let has_column: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('library') WHERE name = 'source_key'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("Could not read the library columns: {e}"))?;
+    if has_column == 0 {
+        return Ok(0);
+    }
+    let rows: Vec<(i64, String)> = {
+        let mut statement = conn
+            .prepare("SELECT id, path FROM library WHERE source_key = ''")
+            .map_err(|e| e.to_string())?;
+        let found = statement
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|e| e.to_string())?;
+        found.flatten().collect()
+    };
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    with_immediate_transaction(conn, |c| {
+        let mut done = 0usize;
+        for (id, path) in &rows {
+            let key = source_key(path);
+            if key.is_empty() {
+                continue;
+            }
+            c.execute(
+                "UPDATE library SET source_key = ?1 WHERE id = ?2",
+                params![key, id],
+            )
+            .map_err(|e| e.to_string())?;
+            done += 1;
+        }
+        Ok(done)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Cross-process library scan fencing
+// ---------------------------------------------------------------------------
+//
+// Two gooseplayer.exe processes share this database ("open in new window"
+// spawns a second full process), and each keeps its own in-memory settings
+// and generation counter — an in-process counter can never stop the *other*
+// process's scan. The fence therefore lives in `schema_meta`, shared
+// storage every process reads and writes through SQLite:
+//
+//   * `library_source_revision` — bumped (in the same transaction that
+//     prunes the removed rows) whenever the source list changes.
+//   * `library_scan_sequence` — a monotonic counter; a scan takes the next
+//     value as its epoch when it starts.
+//   * `library_scan_committed_epoch` — the newest epoch whose scan has
+//     committed.
+//
+// A scan enumerates files with no database lock held, then commits through
+// `library_commit_scan`: one `BEGIN IMMEDIATE` transaction that re-reads
+// the revision and the committed epoch, refuses to write when the revision
+// moved (a source was added/removed mid-scan) or a newer scan already
+// committed, and otherwise applies every upsert, the prune, and the epoch
+// stamp atomically. `BEGIN IMMEDIATE` takes the write lock up front, so a
+// source removal (bump + prune, also one immediate transaction) serialises
+// strictly before or after the commit: commit-first means the removal's
+// prune deletes the stale rows; removal-first means the scan sees the new
+// revision and writes nothing. The epoch check gives the same guarantee
+// between two scans of an unchanged source list, so an older enumeration
+// can never prune rows a newer scan inserted.
+
+const LIBRARY_SOURCE_REVISION_KEY: &str = "library_source_revision";
+const LIBRARY_SCAN_SEQUENCE_KEY: &str = "library_scan_sequence";
+const LIBRARY_SCAN_COMMITTED_KEY: &str = "library_scan_committed_epoch";
+
+fn meta_value(conn: &Connection, key: &str) -> Result<i64, String> {
+    conn.query_row(
+        "SELECT value FROM schema_meta WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+    .map(|value| value.unwrap_or(0))
+}
+
+fn meta_set(conn: &Connection, key: &str, value: i64) -> Result<(), String> {
+    conn.execute(
+        "INSERT INTO schema_meta(key, value) VALUES(?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Increment a `schema_meta` counter in a single statement (atomic on its
+/// own) and return the new value.
+fn meta_bump(conn: &Connection, key: &str) -> Result<i64, String> {
+    conn.execute(
+        "INSERT INTO schema_meta(key, value) VALUES(?1, 1)
+         ON CONFLICT(key) DO UPDATE SET value = value + 1",
+        params![key],
+    )
+    .map_err(|e| e.to_string())?;
+    meta_value(conn, key)
+}
+
+/// Run `body` inside one `BEGIN IMMEDIATE` transaction: the write lock is
+/// taken before the first read inside, so the reads and writes are one
+/// atomic unit against every other connection and process (`busy_timeout`
+/// makes the contender wait instead of failing). Any error rolls back.
+fn with_immediate_transaction<T>(
+    conn: &Connection,
+    body: impl FnOnce(&Connection) -> Result<T, String>,
+) -> Result<T, String> {
+    conn.execute_batch("BEGIN IMMEDIATE")
+        .map_err(|e| format!("Could not begin the library transaction: {e}"))?;
+    match body(conn) {
+        Ok(value) => {
+            conn.execute_batch("COMMIT")
+                .map_err(|e| format!("Could not commit the library transaction: {e}"))?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(error)
+        }
+    }
+}
+
+/// The persisted library source revision: 0 before the first change, then
+/// one more per source add/remove in any process.
+pub fn library_source_revision(conn: &Connection) -> Result<i64, String> {
+    meta_value(conn, LIBRARY_SOURCE_REVISION_KEY)
+}
+
+/// Record a source-list change (a source was added) in shared storage.
+/// Returns the new revision. Pair with saving the source list first: a
+/// scan pairs the saved list with this revision, and any scan that started
+/// earlier sees the mismatch at commit and retries.
+pub fn library_bump_source_revision(conn: &Connection) -> Result<i64, String> {
+    meta_bump(conn, LIBRARY_SOURCE_REVISION_KEY)
+}
+
+/// Start a scan: atomically take the next scan epoch and read the current
+/// source revision. The caller pairs the revision with the source list it
+/// loads next (and re-checks the revision after loading); freeing the lock
+/// straight away is the point — enumeration happens unlocked, and the
+/// commit re-validates under `BEGIN IMMEDIATE`.
+pub fn library_allocate_scan(conn: &Connection) -> Result<(i64, i64), String> {
+    with_immediate_transaction(conn, |c| {
+        let epoch = meta_bump(c, LIBRARY_SCAN_SEQUENCE_KEY)?;
+        let revision = meta_value(c, LIBRARY_SOURCE_REVISION_KEY)?;
+        Ok((epoch, revision))
+    })
+}
+
+/// One file a scan commit writes. Mirrors the scanned fields the library
+/// table stores, so the commit needs no knowledge of the scanner.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LibraryScanFile {
+    pub path: String,
+    pub title: String,
+    pub kind: String,
+    pub year: Option<i64>,
+    pub size: u64,
+    pub file_time: i64,
+}
+
+/// Commit one finished enumeration atomically: validate, upsert every
+/// file, prune (on a complete pass), and stamp the committed epoch — all
+/// in one `BEGIN IMMEDIATE` transaction. Returns the pruned count, or
+/// `None` when the scan is stale: the source revision moved since the scan
+/// allocated (a source was added/removed in this or another process), an
+/// unallocated epoch was handed in, or a newer scan already committed. A
+/// stale scan writes nothing at all, so it can neither re-insert rows for
+/// a removed source nor prune rows a newer scan inserted; the caller
+/// retries with a fresh epoch, revision and source list.
+pub fn library_commit_scan(
+    conn: &Connection,
+    epoch: i64,
+    source_revision: i64,
+    files: &[LibraryScanFile],
+    complete: bool,
+) -> Result<Option<usize>, String> {
+    with_immediate_transaction(conn, |c| {
+        if meta_value(c, LIBRARY_SOURCE_REVISION_KEY)? != source_revision
+            || epoch <= 0
+            || epoch > meta_value(c, LIBRARY_SCAN_SEQUENCE_KEY)?
+            || epoch <= meta_value(c, LIBRARY_SCAN_COMMITTED_KEY)?
+        {
+            return Ok(None);
+        }
+        let mut keep = std::collections::HashSet::new();
+        for file in files {
+            library_upsert(
+                c,
+                &file.path,
+                &file.title,
+                &file.kind,
+                file.year,
+                file.size,
+                file.file_time,
+            )?;
+            keep.insert(file.path.clone());
+        }
+        let removed = if complete {
+            library_prune_inner(c, &keep)?
+        } else {
+            0
+        };
+        meta_set(c, LIBRARY_SCAN_COMMITTED_KEY, epoch)?;
+        Ok(Some(removed))
+    })
+}
+
+/// A source was removed in some process: bump the shared source revision
+/// and delete every row no remaining source covers, in one transaction.
+/// Serialised against scan commits by `BEGIN IMMEDIATE` — a scan that
+/// committed just before is pruned here; a scan committing just after
+/// sees the new revision and writes nothing. Returns the rows deleted.
+pub fn library_source_removed(
+    conn: &Connection,
+    remaining_sources: &[String],
+) -> Result<usize, String> {
+    with_immediate_transaction(conn, |c| {
+        meta_bump(c, LIBRARY_SOURCE_REVISION_KEY)?;
+        library_prune_uncovered_inner(c, remaining_sources)
+    })
+}
+
+/// Prune uncovered rows only if the source revision is still the one the
+/// caller paired with `sources`. Used by the empty-sources scan path,
+/// where there is no enumeration to fence. Returns false (and writes
+/// nothing) when the revision moved.
+pub fn library_prune_uncovered_at_revision(
+    conn: &Connection,
+    sources: &[String],
+    source_revision: i64,
+) -> Result<bool, String> {
+    with_immediate_transaction(conn, |c| {
+        if meta_value(c, LIBRARY_SOURCE_REVISION_KEY)? != source_revision {
+            return Ok(false);
+        }
+        library_prune_uncovered_inner(c, sources)?;
+        Ok(true)
+    })
+}
+
 pub fn library_get(conn: &Connection, id: i64) -> Option<LibraryRow> {
     conn.query_row(
         "SELECT id, path, title, kind, year, tmdb_id, poster, size, file_time, added
@@ -1104,11 +1471,11 @@ pub fn library_rows(
     limit: i64,
     offset: i64,
 ) -> Result<(Vec<LibraryRow>, i64), String> {
-    let pattern = format!("%{}%", query.trim().replace('%', "\\%").replace('_', "\\_"));
+    let pattern = like_contains_pattern(query);
     let order = match sort {
-        "year" => "year IS NULL, year DESC, title COLLATE NOCASE",
-        "added" => "added DESC, title COLLATE NOCASE",
-        _ => "title COLLATE NOCASE",
+        "year" => "library.year IS NULL, library.year DESC, library.title COLLATE NOCASE",
+        "added" => "library.added DESC, library.title COLLATE NOCASE",
+        _ => "library.title COLLATE NOCASE",
     };
     let total: i64 = conn
         .query_row(
@@ -1119,8 +1486,13 @@ pub fn library_rows(
         .map_err(|error| error.to_string())?;
     let mut statement = conn
         .prepare(&format!(
-            "SELECT id, path, title, kind, year, tmdb_id, poster, size, file_time, added
-             FROM library WHERE title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+            "SELECT library.id, library.path, library.title, library.kind, library.year,
+                    library.tmdb_id, library.poster, library.size, library.file_time,
+                    library.added, hist.position AS hist_position, hist.duration AS hist_duration
+             FROM library
+             LEFT JOIN history hist
+               ON hist.source_key = library.source_key
+             WHERE library.title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
              ORDER BY {order} LIMIT ?2 OFFSET ?3"
         ))
         .map_err(|error| error.to_string())?;
@@ -1128,6 +1500,94 @@ pub fn library_rows(
         .query_map(params![pattern, limit.max(1), offset.max(0)], library_from_row)
         .map_err(|error| error.to_string())?;
     Ok((rows.flatten().collect(), total))
+}
+
+/// Normalise a Windows path for component-wise comparison: forward
+/// slashes become backslashes, trailing separators go, case folds.
+fn normalized_windows_path(path: &str) -> String {
+    path.trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+/// Review #13: delete every library row that no remaining source covers.
+/// A row is covered when its path is one of the sources or sits under one
+/// (`D:\Films\Series\…` under `D:\Films`), compared by whole path
+/// components so `D:\Films2` never counts as covered by `D:\Films`. With
+/// no sources left every row goes. Only library rows are deleted; media
+/// files, subtitles and playback history are untouched.
+pub fn library_prune_uncovered(conn: &Connection, sources: &[String]) -> Result<usize, String> {
+    with_immediate_transaction(conn, |c| library_prune_uncovered_inner(c, sources))
+}
+
+/// The uncovered-row deletion itself, for callers that already hold the
+/// write lock inside a larger transaction (a scan commit, a source
+/// removal). The row scan and the deletes are one unit to every other
+/// process.
+fn library_prune_uncovered_inner(
+    conn: &Connection,
+    sources: &[String],
+) -> Result<usize, String> {
+    let roots: Vec<String> = sources
+        .iter()
+        .map(|source| normalized_windows_path(source))
+        .filter(|source| !source.is_empty())
+        .collect();
+    let mut gone: Vec<i64> = Vec::new();
+    {
+        let mut statement = conn
+            .prepare("SELECT id, path FROM library")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|error| error.to_string())?;
+        for row in rows.flatten() {
+            let candidate = normalized_windows_path(&row.1);
+            let covered = roots.iter().any(|root| {
+                candidate == *root
+                    || candidate
+                        .strip_prefix(root.as_str())
+                        .is_some_and(|rest| rest.starts_with('\\'))
+            });
+            if !covered {
+                gone.push(row.0);
+            }
+        }
+    }
+    for id in &gone {
+        conn.execute("DELETE FROM library WHERE id = ?1", params![id])
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(gone.len())
+}
+
+/// G4.2 (inner form): delete rows outside `keep`. Scan commits call this
+/// inside their own immediate transaction; the standalone `library_prune`
+/// below goes through the freshness-checked prune instead.
+fn library_prune_inner(
+    conn: &Connection,
+    keep: &std::collections::HashSet<String>,
+) -> Result<usize, String> {
+    let mut gone: Vec<i64> = Vec::new();
+    {
+        let mut statement = conn
+            .prepare("SELECT id, path FROM library")
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .map_err(|error| error.to_string())?;
+        for row in rows.flatten() {
+            if !keep.contains(&row.1) {
+                gone.push(row.0);
+            }
+        }
+    }
+    for id in &gone {
+        conn.execute("DELETE FROM library WHERE id = ?1", params![id])
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(gone.len())
 }
 
 #[derive(Clone)]
@@ -1314,7 +1774,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION, "the schema version is bumped");
-        assert_eq!(version, 4, "the version is bumped to persist queue playback info");
+        assert_eq!(version, 5, "the version is bumped to the reconciled schema (library source key + queue playback info)");
         let title: String = conn
             .query_row("SELECT title FROM history WHERE source_key = ?1", ["c:\\clips\\a.mkv"], |row| row.get(0))
             .unwrap();
@@ -1330,7 +1790,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(columns, 11, "the library table exists with its eleven columns");
+        assert_eq!(columns, 12, "the library table exists with its twelve columns");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2057,5 +2517,366 @@ mod tests {
         assert!(checked_playlist_path("x.bat:.m3u").is_err());
         assert!(checked_playlist_path(r"C:\a:b.m3u").is_err());
         assert!(checked_playlist_path(r"\\server\share\queue.m3u").is_ok());
+    }
+
+    /// Review #11: a manual TMDB correction survives rescans of the
+    /// unchanged file, and a genuinely replaced file (new size/time)
+    /// starts over with the parsed values and no match.
+    #[test]
+    fn a_manual_match_survives_rescan_until_the_file_changes() {
+        let (conn, dir) = temp_conn();
+        let id = library_upsert(&conn, r"D:\Films\Wrong Name (2001).mkv", "Wrong Name", "film", Some(2001), 100, 5000).unwrap();
+        library_set_match(&conn, id, 42, "poster42.jpg", Some("Right Title"), Some(1999)).unwrap();
+
+        // Rescan with the same size and file time: the correction stays.
+        let again = library_upsert(&conn, r"D:\Films\Wrong Name (2001).mkv", "Wrong Name", "film", Some(2001), 100, 5000).unwrap();
+        assert_eq!(again, id);
+        let row = library_get(&conn, id).unwrap();
+        assert_eq!(row.title, "Right Title");
+        assert_eq!(row.year, Some(1999));
+        assert_eq!(row.tmdb_id, Some(42));
+        assert_eq!(row.poster, "poster42.jpg");
+
+        // The file is replaced under the same name: parsed values return
+        // and the old match (and its poster reference) is cleared.
+        library_upsert(&conn, r"D:\Films\Wrong Name (2001).mkv", "Wrong Name", "film", Some(2001), 200, 6000).unwrap();
+        let row = library_get(&conn, id).unwrap();
+        assert_eq!(row.title, "Wrong Name");
+        assert_eq!(row.year, Some(2001));
+        assert_eq!(row.tmdb_id, None);
+        assert_eq!(row.poster, "");
+
+        // An unmatched file still takes its parsed values on every scan,
+        // and two files with the same title stay independent rows.
+        library_upsert(&conn, r"D:\Films\Wrong Name (2001).mkv", "Wrong Name", "film", Some(2001), 200, 6000).unwrap();
+        let other = library_upsert(&conn, r"D:\Films\Copy of Wrong Name (2001).mkv", "Wrong Name", "film", Some(2001), 200, 6000).unwrap();
+        assert_ne!(other, id);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Review #13: removing a source deletes only the rows no remaining
+    /// source covers, by whole path components.
+    #[test]
+    fn prune_uncovered_keeps_rows_under_remaining_sources() {
+        let (conn, dir) = temp_conn();
+        for path in [
+            r"D:\Films\A.mkv",
+            r"D:\Films\Series\B.mkv",
+            r"D:\Films2\C.mkv",
+            r"E:\Other\D.mkv",
+        ] {
+            library_upsert(&conn, path, "T", "film", None, 1, 1).unwrap();
+        }
+        // D:\Films2 is not covered by D:\Films.
+        let removed = library_prune_uncovered(&conn, &[r"D:\Films".to_string(), r"D:\Films2".to_string()]).unwrap();
+        assert_eq!(removed, 1, "only the E: row is uncovered");
+        let (rows, total) = library_rows(&conn, "", "title", 50, 0).unwrap();
+        assert_eq!(total, 3);
+        assert!(rows.iter().all(|row| !row.path.starts_with("E:")));
+
+        // Trailing separators and forward slashes still cover.
+        let removed = library_prune_uncovered(&conn, &["d:/films/".to_string(), r"D:\Films2".to_string()]).unwrap();
+        assert_eq!(removed, 0);
+
+        // Removing the last source empties the table.
+        let removed = library_prune_uncovered(&conn, &[]).unwrap();
+        assert_eq!(removed, 3);
+        assert_eq!(library_rows(&conn, "", "title", 50, 0).unwrap().1, 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn watched_status_comes_from_history() {
+        let (conn, dir) = temp_conn();
+        library_upsert(&conn, r"D:\Films\Half.mkv", "Half", "film", None, 1, 1).unwrap();
+        library_upsert(&conn, r"D:\Films\Done.mkv", "Done", "film", None, 1, 1).unwrap();
+        library_upsert(&conn, r"D:\Films\New.mkv", "New", "film", None, 1, 1).unwrap();
+        record(&conn, &rec(r"D:\Films\Half.mkv", "Half", 50.0, 100.0)).unwrap();
+        record(&conn, &rec(r"D:\Films\Done.mkv", "Done", 99.0, 100.0)).unwrap();
+        let (rows, _) = library_rows(&conn, "", "title", 50, 0).unwrap();
+        let by_title: std::collections::HashMap<&str, &LibraryRow> =
+            rows.iter().map(|row| (row.title.as_str(), row)).collect();
+        assert!(!by_title["Half"].watched);
+        assert_eq!(by_title["Half"].progress, 0.5);
+        assert!(by_title["Done"].watched, "the last 5% counts as watched");
+        assert_eq!(by_title["New"].progress, 0.0);
+        assert!(!by_title["New"].watched);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Review #22 (library side): a backslash in the query is literal.
+    #[test]
+    fn library_search_treats_backslashes_literally() {
+        let (conn, dir) = temp_conn();
+        library_upsert(&conn, r"D:\Films\A.mkv", r"Movies\A", "film", None, 1, 1).unwrap();
+        library_upsert(&conn, r"D:\Films\B.mkv", "MoviesA", "film", None, 1, 1).unwrap();
+        let (rows, total) = library_rows(&conn, r"Movies\A", "title", 50, 0).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(rows[0].title, r"Movies\A");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Watched status: history keys fold case in Rust (full Unicode), while
+    /// SQLite `lower()` folds ASCII only. The library row must persist the
+    /// Rust key (`source_key`) so `É`/`İ` paths join. `İ` is the longest
+    /// reminder: Rust lowercases it to `i` + combining dot above, SQL
+    /// `lower()` leaves it untouched and the old join never matched.
+    #[test]
+    fn watched_status_matches_uppercase_non_ascii_paths() {
+        let (conn, dir) = temp_conn();
+        let eternel = r"D:\Films\ÉTERNEL (2001).mkv";
+        let istanbul = "D:\\Films\\İSTANBUL.mkv";
+        library_upsert(&conn, eternel, "Éternel", "film", Some(2001), 1, 1).unwrap();
+        library_upsert(&conn, istanbul, "Istanbul", "film", None, 1, 1).unwrap();
+
+        // The persisted key is exactly the history normalisation.
+        let stored: String = conn
+            .query_row(
+                "SELECT source_key FROM library WHERE path = ?1",
+                [istanbul],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, "d:\\films\\i\u{307}stanbul.mkv");
+        assert_eq!(stored, source_key(istanbul));
+
+        // History was recorded under a differently-cased spelling; the Rust
+        // keys still agree, so the watched join must find it.
+        record(&conn, &rec(r"d:\films\éternel (2001).mkv", "Éternel", 99.0, 100.0)).unwrap();
+        record(&conn, &rec(istanbul, "Istanbul", 50.0, 100.0)).unwrap();
+        let (rows, total) = library_rows(&conn, "", "title", 50, 0).unwrap();
+        assert_eq!(total, 2);
+        let by_title: std::collections::HashMap<&str, &LibraryRow> =
+            rows.iter().map(|row| (row.title.as_str(), row)).collect();
+        assert!(by_title["Éternel"].watched, "uppercase É path joins its history row");
+        assert_eq!(by_title["Éternel"].progress, 0.99);
+        assert_eq!(by_title["Istanbul"].progress, 0.5, "İ path joins too (half watched)");
+        assert!(!by_title["Istanbul"].watched);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Rows an older build left with an empty key are refilled on open,
+    /// with the Rust normalisation, and then join history again.
+    #[test]
+    fn empty_library_source_keys_are_backfilled_on_open() {
+        let (conn, dir) = temp_conn();
+        let path = r"D:\Films\ÉTERNEL (2001).mkv";
+        library_upsert(&conn, path, "Éternel", "film", Some(2001), 1, 1).unwrap();
+        record(&conn, &rec(path, "Éternel", 99.0, 100.0)).unwrap();
+        conn.execute("UPDATE library SET source_key = ''", []).unwrap();
+        let (rows, _) = library_rows(&conn, "", "title", 50, 0).unwrap();
+        assert_eq!(rows[0].progress, 0.0, "an empty key cannot join yet");
+
+        init_schema(&conn).unwrap();
+        let stored: String = conn
+            .query_row("SELECT source_key FROM library WHERE path = ?1", [path], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, r"d:\films\éternel (2001).mkv");
+        let (rows, _) = library_rows(&conn, "", "title", 50, 0).unwrap();
+        assert!(rows[0].watched, "the backfilled key joins history again");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A version-3 database (library table without `source_key`) migrates
+    /// to v4: the column is added and existing rows are backfilled with the
+    /// Rust key, so watched status survives the upgrade for É paths.
+    #[test]
+    fn a_version_three_database_gains_and_backfills_the_source_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "goose-history-v3key-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.sqlite3");
+        let eternel = r"D:\Films\ÉTERNEL (2001).mkv";
+        {
+            // Exactly the v3 library table: eleven columns, no source_key.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_key TEXT NOT NULL UNIQUE,
+                    source TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'file',
+                    position REAL NOT NULL DEFAULT 0,
+                    duration REAL NOT NULL DEFAULT 0,
+                    updated INTEGER NOT NULL
+                );
+                CREATE TABLE queue (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    position INTEGER NOT NULL
+                );
+                CREATE TABLE schema_meta (
+                    key TEXT PRIMARY KEY,
+                    value INTEGER NOT NULL
+                );
+                CREATE TABLE subs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_key TEXT NOT NULL UNIQUE,
+                    video TEXT NOT NULL,
+                    path TEXT NOT NULL,
+                    language TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE library (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'other',
+                    year INTEGER,
+                    tmdb_id INTEGER,
+                    poster TEXT NOT NULL DEFAULT '',
+                    size INTEGER NOT NULL DEFAULT 0,
+                    file_time INTEGER NOT NULL DEFAULT 0,
+                    added INTEGER NOT NULL,
+                    tmdb_fetched_at INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO schema_meta(key, value) VALUES('version', 3);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO history(source_key, source, title, kind, position, duration, updated)
+                 VALUES(?1, ?2, 'Éternel', 'file', 99.0, 100.0, 111)",
+                params![source_key(eternel), eternel],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO library(path, title, kind, year, size, file_time, added)
+                 VALUES(?1, 'Éternel', 'film', 2001, 10, 20, 30)",
+                params![eternel],
+            )
+            .unwrap();
+        }
+        let conn = open(&path).unwrap();
+        let version: i32 = conn
+            .query_row("SELECT value FROM schema_meta WHERE key = 'version'", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 5, "the schema version is bumped to the reconciled schema");
+        let columns: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('library')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, 12, "the library table gains its twelfth column");
+        let stored: String = conn
+            .query_row("SELECT source_key FROM library WHERE path = ?1", [eternel], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, r"d:\films\éternel (2001).mkv", "backfilled with the Rust key");
+        let (rows, _) = library_rows(&conn, "", "title", 50, 0).unwrap();
+        assert!(rows[0].watched, "watched status survives the migration");
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scan_file(path: &str) -> LibraryScanFile {
+        LibraryScanFile {
+            path: path.into(),
+            title: "T".into(),
+            kind: "film".into(),
+            year: None,
+            size: 1,
+            file_time: 1,
+        }
+    }
+
+    fn library_paths(conn: &Connection) -> Vec<String> {
+        let (rows, _) = library_rows(conn, "", "title", 50, 0).unwrap();
+        rows.iter().map(|row| row.path.clone()).collect()
+    }
+
+    /// Cross-process race, simulated with two connections to one file (the
+    /// two gooseplayer.exe windows): process A starts a scan of
+    /// `D:\Films`, process B then removes that source (bump + prune in one
+    /// transaction, as `library_source_removed` does), and A's finished
+    /// enumeration must not re-insert the removed rows when it commits.
+    #[test]
+    fn a_stale_scan_cannot_reinsert_rows_after_another_process_removes_the_source() {
+        let (conn_a, dir) = temp_conn();
+        let conn_b = open(&dir.join("history.sqlite3")).unwrap();
+        let old = r"D:\Films\Old.mkv";
+        library_upsert(&conn_a, old, "Old", "film", None, 1, 1).unwrap();
+
+        // A allocates its epoch and the revision its source list pairs with.
+        let (epoch_a, revision_a) = library_allocate_scan(&conn_a).unwrap();
+
+        // B removes the only source: revision bump and prune are atomic.
+        let removed = library_source_removed(&conn_b, &[]).unwrap();
+        assert_eq!(removed, 1, "B prunes the removed source's rows");
+        assert_eq!(library_source_revision(&conn_b).unwrap(), revision_a + 1);
+        assert!(library_paths(&conn_b).is_empty());
+
+        // A's enumeration finishes after B's removal and tries to commit.
+        let committed = library_commit_scan(
+            &conn_a,
+            epoch_a,
+            revision_a,
+            &[scan_file(old), scan_file(r"D:\Films\Other.mkv")],
+            true,
+        )
+        .unwrap();
+        assert_eq!(committed, None, "the stale scan is refused at commit");
+        assert!(
+            library_paths(&conn_a).is_empty(),
+            "no removed-source row came back"
+        );
+
+        drop(conn_b);
+        drop(conn_a);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Newer-scan race: process A starts scanning first, process B starts
+    /// later (higher epoch) and commits first — its enumeration saw a new
+    /// file A's missed. A's older commit, complete passes included, must
+    /// be refused instead of pruning B's newer row. A scan allocated
+    /// afterwards still commits normally, so fencing never wedges the
+    /// library.
+    #[test]
+    fn an_older_scan_cannot_prune_rows_a_newer_scan_committed() {
+        let (conn_a, dir) = temp_conn();
+        let conn_b = open(&dir.join("history.sqlite3")).unwrap();
+        let shared = r"D:\Films\Shared.mkv";
+        let fresh = r"D:\Films\Fresh.mkv";
+        library_upsert(&conn_a, shared, "Shared", "film", None, 1, 1).unwrap();
+
+        let (epoch_a, revision_a) = library_allocate_scan(&conn_a).unwrap();
+        let (epoch_b, revision_b) = library_allocate_scan(&conn_b).unwrap();
+        assert!(epoch_b > epoch_a, "epochs are allocated monotonically across connections");
+        assert_eq!(revision_a, revision_b, "the sources did not change");
+
+        // B (newer) enumerates both files and commits first.
+        let committed_b = library_commit_scan(
+            &conn_b,
+            epoch_b,
+            revision_b,
+            &[scan_file(shared), scan_file(fresh)],
+            true,
+        )
+        .unwrap();
+        assert_eq!(committed_b, Some(0));
+
+        // A (older) enumerates only the shared file; its prune would eat Fresh.
+        let committed_a = library_commit_scan(&conn_a, epoch_a, revision_a, &[scan_file(shared)], true)
+            .unwrap();
+        assert_eq!(committed_a, None, "the older scan is fenced out");
+        let paths = library_paths(&conn_a);
+        assert_eq!(paths.len(), 2, "the newer scan's row survives");
+        assert!(paths.iter().any(|path| path == fresh));
+
+        // A scan started after B commits normally — and may prune for real.
+        let (epoch_c, revision_c) = library_allocate_scan(&conn_a).unwrap();
+        let committed_c = library_commit_scan(&conn_a, epoch_c, revision_c, &[scan_file(shared)], true)
+            .unwrap();
+        assert_eq!(committed_c, Some(1), "the newest scan prunes Fresh for real");
+        assert_eq!(library_paths(&conn_a), vec![shared.to_string()]);
+
+        drop(conn_b);
+        drop(conn_a);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

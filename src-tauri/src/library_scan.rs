@@ -8,14 +8,28 @@
 //! Nothing here logs a path of the owner's beyond what the page shows, and
 //! nothing here touches the network.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::library;
 
-/// G4.1: at most 5,000 files in one scan; the rest comes with the next scan.
+/// G4.1: a bound for one `scan_folder` call. A library scan no longer
+/// stops here (review #12): it enumerates every source completely, in
+/// batches, so files past the first 5,000 — and later roots — are not
+/// starved by the same ordered prefix on every pass.
+#[allow(dead_code)]
 pub const SCAN_LIMIT: usize = 5000;
+
+/// The result of one complete enumeration of a folder tree.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanOutcome {
+    pub files: Vec<Scanned>,
+    /// False when any part of the tree could not be read; the caller must
+    /// then keep the rows it already has instead of pruning.
+    pub complete: bool,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Named {
@@ -221,10 +235,16 @@ fn hash_tree(
     folder: &Path,
     relative: &str,
     hasher: &mut Sha256,
+    visited: &mut HashSet<PathBuf>,
 ) -> Option<()> {
     let meta = std::fs::metadata(folder).ok()?;
     if !meta.is_dir() {
         return None;
+    }
+    if let Ok(real) = folder.canonicalize() {
+        if !visited.insert(real) {
+            return Some(());
+        }
     }
     hasher.update(b"dir\0");
     hasher.update((relative.len() as u64).to_be_bytes());
@@ -250,7 +270,7 @@ fn hash_tree(
             format!("{relative}/{name}")
         };
         if is_dir {
-            hash_tree(&child, &child_relative, hasher)?;
+            hash_tree(&child, &child_relative, hasher, visited)?;
         } else {
             hasher.update(b"file\0");
             hasher.update((child_relative.len() as u64).to_be_bytes());
@@ -275,7 +295,7 @@ pub fn folder_stamp(path: &Path) -> Option<String> {
     let time = modified_ms(&meta);
     let mut hasher = Sha256::new();
     hasher.update(b"goose-library-stamp-v2\0");
-    hash_tree(path, "", &mut hasher)?;
+    hash_tree(path, "", &mut hasher, &mut HashSet::new())?;
     let digest: String = hasher
         .finalize()
         .iter()
@@ -365,15 +385,40 @@ pub struct FolderScan {
 pub fn scan_folder(folder: &Path, limit: usize) -> FolderScan {
     let mut out = Vec::new();
     let mut status = TraversalStatus::default();
-    walk(folder, limit, &mut out, &mut status);
+    let mut visited: Vec<PathBuf> = Vec::new();
+    walk(folder, limit, &mut out, &mut visited, &mut status);
     out.sort_by(|a, b| library::natural_cmp(&a.path, &b.path));
     FolderScan { files: out, status }
 }
 
-fn walk(folder: &Path, limit: usize, out: &mut Vec<Scanned>, status: &mut TraversalStatus) {
+/// Review #12: read one source folder completely -- no file count cap -- so
+/// every file appears once however large the tree is. `complete` is false
+/// when part of the tree could not be read.
+pub fn scan_folder_full(folder: &Path) -> ScanOutcome {
+    let result = scan_folder(folder, usize::MAX);
+    ScanOutcome {
+        files: result.files,
+        complete: !result.status.incomplete(),
+    }
+}
+
+fn walk(
+    folder: &Path,
+    limit: usize,
+    out: &mut Vec<Scanned>,
+    visited: &mut Vec<PathBuf>,
+    status: &mut TraversalStatus,
+) {
     if out.len() >= limit {
         status.capped = true;
         return;
+    }
+    // A linked folder that points back into the tree must not loop.
+    if let Ok(real) = folder.canonicalize() {
+        if visited.contains(&real) {
+            return;
+        }
+        visited.push(real);
     }
     let read = match std::fs::read_dir(folder) {
         Ok(read) => read,
@@ -426,7 +471,7 @@ fn walk(folder: &Path, limit: usize, out: &mut Vec<Scanned>, status: &mut Traver
             .file_stem()
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_default();
-        let named = parse_name(&stem);
+        let named = name_for_file(&file, &stem);
         let file_time = meta
             .modified()
             .ok()
@@ -447,8 +492,112 @@ fn walk(folder: &Path, limit: usize, out: &mut Vec<Scanned>, status: &mut Traver
             status.capped = true;
             return;
         }
-        walk(&folder, limit, out, status);
+        walk(&folder, limit, out, visited, status);
     }
+}
+
+/// The name a scanned file gets. A file whose own name is only an episode
+/// marker (`S01E02`, `02`, `Episode 2`) carries no series name of its own,
+/// so an episode nested in its show folder — or in a `Season 1` folder
+/// inside the show folder — takes the series title from the folder it
+/// sits in, the same way `Breaking Bad S01E02.mkv` is titled from its
+/// file name.
+fn name_for_file(file: &Path, stem: &str) -> Named {
+    let named = parse_name(stem);
+    if named.kind == "series" || !generic_episode_stem(stem) {
+        return named;
+    }
+    match folder_series_title(file) {
+        Some(title) => Named {
+            title,
+            year: None,
+            kind: "series".into(),
+        },
+        None => named,
+    }
+}
+
+/// Is this file stem nothing but an episode marker?
+fn generic_episode_stem(stem: &str) -> bool {
+    let compact: String = stem
+        .to_uppercase()
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect();
+    if compact.is_empty() {
+        return false;
+    }
+    if compact.chars().all(|character| character.is_ascii_digit()) {
+        return true;
+    }
+    for prefix in ["EPISODE", "EP", "E", "PART"] {
+        if let Some(rest) = compact.strip_prefix(prefix) {
+            if !rest.is_empty() && rest.chars().all(|character| character.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    // S01E02 with nothing around it.
+    let Some(season_end) = compact[1..].find('E') else {
+        return false;
+    };
+    let season_end = season_end + 1;
+    compact.starts_with('S')
+        && compact[1..season_end].chars().all(|c| c.is_ascii_digit())
+        && !compact[1..season_end].is_empty()
+        && compact[season_end + 1..]
+            .chars()
+            .all(|character| character.is_ascii_digit())
+        && compact.len() > season_end + 1
+}
+
+/// The series title a folder chain names: the file's own folder first,
+/// then its parent (for a `Season 1` folder). A trailing season word
+/// (`Show S01`, `Show Season 1`) is not part of the title.
+fn folder_series_title(file: &Path) -> Option<String> {
+    let parent = file.parent()?;
+    for folder in [Some(parent), parent.parent()] {
+        let Some(folder) = folder else { continue };
+        let Some(name) = folder.file_name().map(|name| name.to_string_lossy().to_string()) else {
+            continue;
+        };
+        let parsed = parse_name(&name);
+        if parsed.kind == "series" {
+            return Some(parsed.title);
+        }
+        if let Some(title) = without_season_suffix(&tidy(&name)) {
+            return Some(title);
+        }
+    }
+    None
+}
+
+/// `Breaking Bad S01` and `Breaking Bad Season 1` name the series
+/// `Breaking Bad`; a folder that is only a season word names nothing.
+fn without_season_suffix(title: &str) -> Option<String> {
+    let words: Vec<&str> = title.split_whitespace().collect();
+    if words.is_empty() {
+        return None;
+    }
+    let is_number = |word: &str| !word.is_empty() && word.chars().all(|c| c.is_ascii_digit());
+    let is_season_word = |word: &str| {
+        word.eq_ignore_ascii_case("season")
+            || word.eq_ignore_ascii_case("series")
+            || (word.len() > 1
+                && (word.starts_with('S') || word.starts_with('s'))
+                && is_number(&word[1..]))
+    };
+    let mut kept = words.len();
+    if kept > 0 && is_number(words[kept - 1]) && kept > 1 && is_season_word(words[kept - 2]) {
+        kept -= 2;
+    } else if kept > 0 && is_season_word(words[kept - 1]) {
+        kept -= 1;
+    }
+    let title = words[..kept].join(" ");
+    if title.is_empty() || is_number(&title) {
+        return None;
+    }
+    Some(title)
 }
 
 #[cfg(test)]
@@ -608,6 +757,87 @@ mod tests {
         assert!(changed, "removing a source is a reason");
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn folder_stamp_hashes_ordinary_trees_and_terminates_directory_cycles() {
+        #[cfg(unix)]
+        fn make_cycle(target: &Path, link: &Path) -> std::io::Result<()> {
+            std::os::unix::fs::symlink(target, link)
+        }
+
+        #[cfg(windows)]
+        fn make_cycle(target: &Path, link: &Path) -> std::io::Result<()> {
+            // `cmd` re-parses a split argument list in a way that turns the
+            // link path into a switch, and std's backslash quoting is not what
+            // cmd expects, so the whole `mklink` command goes as raw text.
+            use std::os::windows::process::CommandExt;
+            let mut command = std::process::Command::new("cmd");
+            command.arg("/C").raw_arg(format!(
+                "mklink /J \"{}\" \"{}\"",
+                link.display(),
+                target.display()
+            ));
+            let output = command.output()?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(format!(
+                    "mklink /J failed: {} {}",
+                    String::from_utf8_lossy(&output.stdout).trim(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                )))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("gp-hash-cycle-{}", std::process::id()));
+        let link = dir.join("nested/back-to-root");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::write(dir.join("root.mkv"), b"root").unwrap();
+        std::fs::write(dir.join("nested/inside.mkv"), b"inside").unwrap();
+
+        let ordinary_stamp = folder_stamp(&dir).expect("ordinary tree should be hashable");
+        assert_eq!(
+            folder_stamp(&dir),
+            Some(ordinary_stamp.clone()),
+            "an unchanged tree keeps its stamp"
+        );
+
+        // The reasoning below is only exercised for real when the linked
+        // folder exists, so a host that cannot create one must fail loudly
+        // instead of passing as if the cycle had been covered.
+        make_cycle(&dir, &link).expect("the test must create a directory cycle");
+        assert!(
+            link.join("root.mkv").is_file(),
+            "the linked folder must resolve back to the tree root"
+        );
+        eprintln!(
+            "directory cycle created: {} -> {}",
+            link.display(),
+            dir.display()
+        );
+
+        let cyclic_stamp = folder_stamp(&dir).expect("a directory cycle should be skipped");
+        assert_eq!(
+            folder_stamp(&dir),
+            Some(cyclic_stamp.clone()),
+            "repeated visits of a cyclic tree terminate with the same stamp"
+        );
+
+        // A change anywhere in the tree still has to invalidate the stamp,
+        // so a skipped cycle cannot hide later media additions.
+        std::fs::write(dir.join("nested/later.mkv"), b"later").unwrap();
+        let changed = folder_stamp(&dir).expect("a cyclic tree stays hashable after a change");
+        assert_ne!(
+            changed, cyclic_stamp,
+            "a nested media change must change the stamp"
+        );
+        assert_eq!(folder_stamp(&dir), Some(changed), "the new stamp is stable");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!dir.exists(), "the junction-bearing test tree must be cleaned up");
+    }
+
     #[test]
     fn a_scan_reads_a_tree_and_skips_what_it_should() {
         let dir = std::env::temp_dir().join(format!("gp5-scan-{}", std::process::id()));
@@ -629,6 +859,61 @@ mod tests {
         let limited = scan_folder(&dir, 2);
         assert_eq!(limited.files.len(), 2, "a scan stops at its limit");
         assert!(limited.status.capped, "a capped scan is incomplete");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review #12: the full enumeration is not capped, and a folder that
+    /// cannot be read reports the pass as incomplete.
+    #[test]
+    fn a_full_scan_reads_every_file_and_reports_unreadable_trees() {
+        let dir = std::env::temp_dir().join(format!("gp12-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        for index in 0..6 {
+            std::fs::write(dir.join(format!("a/Film {index} ({}) .mkv", 2000 + index)).with_extension("mkv"), b"x").unwrap();
+            std::fs::write(dir.join(format!("b/Film {}.mkv", index + 6)), b"x").unwrap();
+        }
+        let outcome = scan_folder_full(&dir);
+        assert!(outcome.complete);
+        assert_eq!(outcome.files.len(), 12, "both subtrees are read in full");
+        let missing = scan_folder_full(&dir.join("gone"));
+        assert!(!missing.complete, "an unreadable root is an incomplete pass");
+        assert!(missing.files.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Episodes whose file names are only episode markers take their
+    /// series title from the folder they are nested in.
+    #[test]
+    fn nested_episodes_take_the_series_name_from_their_folder() {
+        let dir = std::env::temp_dir().join(format!("gp-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Breaking Bad").join("Season 1")).unwrap();
+        std::fs::create_dir_all(dir.join("Dark")).unwrap();
+        std::fs::create_dir_all(dir.join("Weird Show S01")).unwrap();
+        std::fs::write(dir.join("Breaking Bad/Season 1/S01E01.mkv"), b"x").unwrap();
+        std::fs::write(dir.join("Breaking Bad/Season 1/S01E02.mkv"), b"x").unwrap();
+        std::fs::write(dir.join("Dark/S01E01.mkv"), b"x").unwrap();
+        std::fs::write(dir.join("Weird Show S01/01.mkv"), b"x").unwrap();
+        std::fs::write(dir.join("Plain Film (2003).mkv"), b"x").unwrap();
+        let found = scan_folder_full(&dir);
+        assert!(found.complete);
+        let brief: Vec<(&str, &str)> = found
+            .files
+            .iter()
+            .map(|file| (file.title.as_str(), file.kind.as_str()))
+            .collect();
+        assert_eq!(
+            brief,
+            vec![
+                ("Breaking Bad", "series"),
+                ("Breaking Bad", "series"),
+                ("Dark", "series"),
+                ("Plain Film", "film"),
+                ("Weird Show", "series"),
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

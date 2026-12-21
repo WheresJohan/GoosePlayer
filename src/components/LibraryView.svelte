@@ -22,12 +22,19 @@
   let posters = $state<Record<number, string>>({});
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
   // G4.7: "Fix match" — search by title and year, then pick from the list.
+  // Review #14: the editor is bound to the row that opened it. Focusing or
+  // sorting the grid behind the editor must never retarget the search or
+  // the pick onto another film.
   let fixOpen = $state(false);
   let fixTitle = $state("");
   let fixYear = $state("");
   let fixResults = $state<import("../lib/api").TmdbMatch[]>([]);
   let fixBusy = $state(false);
   let fixNote = $state("");
+  let fixTargetId = $state<number | null>(null);
+  let fixTargetTitle = $state("");
+  let fixTargetKind = $state("");
+  let fixSearchToken = 0;
 
   onMount(() => {
     let mounted = true;
@@ -168,6 +175,10 @@
   function openFix() {
     const row = rows[focusIndex];
     if (!row) return;
+    fixSearchToken += 1;
+    fixTargetId = row.id;
+    fixTargetTitle = row.title;
+    fixTargetKind = row.kind;
     fixOpen = true;
     fixTitle = row.title;
     fixYear = row.year ? String(row.year) : "";
@@ -175,33 +186,53 @@
     fixNote = "";
   }
 
+  function closeFix() {
+    fixSearchToken += 1;
+    fixOpen = false;
+    fixTargetId = null;
+    fixResults = [];
+    fixNote = "";
+  }
+
   async function searchFix() {
-    const row = rows[focusIndex];
-    if (!row) return;
+    const targetId = fixTargetId;
+    if (targetId === null) return;
+    const token = ++fixSearchToken;
     fixBusy = true;
     fixNote = "";
     try {
       const year = fixYear.trim() ? Number(fixYear.trim()) : null;
-      fixResults = await api.libraryFindMatch(fixTitle.trim() || row.title, year, row.kind);
+      const found = await api.libraryFindMatch(
+        fixTitle.trim() || fixTargetTitle,
+        year,
+        fixTargetKind,
+      );
+      // A response from an earlier search, a closed editor or a different
+      // target must not land in this editor.
+      if (token !== fixSearchToken || fixTargetId !== targetId || !fixOpen) return;
+      fixResults = found;
       if (!fixResults.length) fixNote = "Nothing was found on TMDB.";
     } catch (problem) {
-      fixNote = String(problem);
+      if (token === fixSearchToken && fixTargetId === targetId && fixOpen) {
+        fixNote = String(problem);
+      }
     } finally {
-      fixBusy = false;
+      if (token === fixSearchToken) fixBusy = false;
     }
   }
 
   async function pickFix(match: import("../lib/api").TmdbMatch) {
-    const row = rows[focusIndex];
-    if (!row) return;
+    const targetId = fixTargetId;
+    if (targetId === null) return;
     fixBusy = true;
     try {
-      await api.librarySetMatch(row.id, match.id, match.posterPath, match.title, match.year);
-      fixOpen = false;
-      fixResults = [];
+      await api.librarySetMatch(targetId, match.id, match.posterPath, match.title, match.year);
+      closeFix();
       posters = {};
       await refresh(0);
     } catch (problem) {
+      // The backend refuses a gone entry; say so here instead of writing
+      // the correction onto whatever the grid has focused meanwhile.
       fixNote = String(problem);
     } finally {
       fixBusy = false;
@@ -242,7 +273,7 @@
           <input class="search" bind:value={fixTitle} placeholder="Title" aria-label="Title to look for" />
           <input class="year" bind:value={fixYear} placeholder="Year" aria-label="Year" />
           <button class="btn small" onclick={() => void searchFix()} disabled={fixBusy}>Search</button>
-          <button class="btn small ghost" onclick={() => (fixOpen = false)}>Cancel</button>
+          <button class="btn small ghost" onclick={closeFix}>Cancel</button>
         </div>
         {#if fixNote}<p class="message">{fixNote}</p>{/if}
         {#if fixResults.length}
@@ -291,7 +322,17 @@
             <span class="poster plain"><span>{row.title.slice(0, 1)}</span></span>
           {/if}
           <span class="title">{row.title}</span>
-          <span class="meta">{[yearOf(row), kindOf(row)].filter(Boolean).join(" · ")}</span>
+          <span class="meta">{[yearOf(row), kindOf(row), row.watched ? "Watched" : ""].filter(Boolean).join(" · ")}</span>
+          {#if !row.watched && (row.progress ?? 0) > 0}
+            <span
+              class="watch-progress"
+              role="progressbar"
+              aria-label={`Progress for ${row.title}`}
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow={Math.round(Math.min(1, Math.max(0, row.progress)) * 100)}
+            ><i style={`width:${(Math.min(1, Math.max(0, row.progress)) * 100).toFixed(1)}%`}></i></span>
+          {/if}
         </button>
       {/each}
       {#if !rows.length && !busy}
@@ -467,6 +508,18 @@
   .meta {
     font-size: 11px;
     opacity: 0.6;
+  }
+  .watch-progress {
+    display: block;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.14);
+    overflow: hidden;
+  }
+  .watch-progress i {
+    display: block;
+    height: 100%;
+    background: var(--accent, #f5b45c);
   }
   .empty-notice {
     grid-column: 1 / -1;

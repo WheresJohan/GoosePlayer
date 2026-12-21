@@ -188,10 +188,40 @@ fn wait_ready() -> Result<(), String> {
 
 /// Cache key: the file identity plus a 10 second bucket, so scrubbing reuses
 /// the same frame instead of decoding the file again.
+#[allow(dead_code)]
 fn cache_name(source: &str, seconds: f64) -> String {
+    cache_name_for(source, seconds, 0, 0)
+}
+
+/// O16a: the cache key for a real file also carries its size and last
+/// write time, so a film replaced under the same name and path gets fresh
+/// timeline pictures instead of the replaced film's frames. A file that
+/// cannot be statted keeps the plain path key.
+fn cache_name_for_file(source: &str, seconds: f64) -> String {
+    let (size, modified) = std::fs::metadata(source)
+        .map(|meta| {
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis() as u64)
+                .unwrap_or(0);
+            (meta.len(), modified)
+        })
+        .unwrap_or((0, 0));
+    cache_name_for(source, seconds, size, modified)
+}
+
+fn cache_name_for(source: &str, seconds: f64, size: u64, modified_ms: u64) -> String {
     let bucket = (seconds.max(0.0) / 10.0).floor() as u64;
     let mut hash: u64 = 0xcbf29ce484222325;
-    for byte in source.as_bytes().iter().chain(bucket.to_le_bytes().iter()) {
+    for byte in source
+        .as_bytes()
+        .iter()
+        .chain(bucket.to_le_bytes().iter())
+        .chain(size.to_le_bytes().iter())
+        .chain(modified_ms.to_le_bytes().iter())
+    {
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
@@ -250,7 +280,7 @@ pub fn grab(app: &AppHandle, source: &str, seconds: f64) -> Result<String, Strin
     local_source(source)?;
     let _gate = SESSION.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     ensure(app)?;
-    let target = cache_dir().join(cache_name(source, seconds));
+    let target = cache_dir().join(cache_name_for_file(source, seconds));
     if target.exists() {
         if let Ok(bytes) = std::fs::read(&target) {
             return Ok(data_url(&bytes));
@@ -413,5 +443,23 @@ mod tests {
         assert!(local_source(r"D:\Media\episode 10.mkv").is_ok());
         assert!(local_source(r"\\server\share\Film.mkv").is_ok());
         assert!(local_source("/mnt/media/Film.mkv").is_ok());
+    }
+
+    /// O16a: replacing the file under the same path changes the cache key,
+    /// so its timeline pictures are regenerated.
+    #[test]
+    fn a_replaced_file_gets_a_new_cache_name() {
+        let dir = std::env::temp_dir().join(format!("goose-thumbs-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Film.mkv");
+        std::fs::write(&file, b"first").unwrap();
+        let source = file.to_string_lossy().to_string();
+        let before = cache_name_for_file(&source, 12.0);
+        assert_eq!(before, cache_name_for_file(&source, 12.0), "an unchanged file keeps its key");
+        std::fs::write(&file, b"first film, replaced").unwrap();
+        let after = cache_name_for_file(&source, 12.0);
+        assert_ne!(before, after, "a replaced file must not reuse the old frames");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

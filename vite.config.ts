@@ -18,6 +18,7 @@ export default defineConfig({
     watch: { ignored: ["**/src-tauri/**"] },
   },
   build: {
+    assetsInlineLimit: (path) => path.endsWith("/gooseplayer-icon.svg") ? true : undefined,
     target: "es2022",
     sourcemap: false,
   },

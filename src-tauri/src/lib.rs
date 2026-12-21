@@ -465,8 +465,44 @@ struct ScanSummary {
     message: String,
 }
 
+/// Review #13: bumped whenever the library sources change *in this
+/// process*, so a long enumeration here can abandon its stale source list
+/// early. This counter cannot see another gooseplayer.exe process, so it
+/// is only a shortcut: the binding cross-process fence is the persisted
+/// source revision + scan epoch in the shared database (see
+/// `history::library_commit_scan`), validated inside the commit
+/// transaction.
+static LIBRARY_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn library_generation() -> u64 {
+    LIBRARY_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn bump_library_generation() {
+    LIBRARY_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 fn library_sources_of(settings: &Settings) -> Vec<String> {
     settings.library_sources.clone()
+}
+
+/// The library sources as the shared settings file last saved them —
+/// another process's add/remove lands there before it bumps the database
+/// revision, so a scan reads the list from the file and pairs it with a
+/// revision read around the load (see `library_scan`). Falls back to this
+/// process's in-memory copy when the file is not there.
+fn shared_library_sources(fallback: &[String]) -> Vec<String> {
+    let file = paths::settings_file();
+    if file.exists() {
+        settings::load_from(&file).library_sources
+    } else {
+        fallback.to_vec()
+    }
+}
+
+fn library_sources_shared(state: &Mutex<Settings>) -> Vec<String> {
+    let current = library_sources_of(&lock(state));
+    shared_library_sources(&current)
 }
 
 #[tauri::command]
@@ -488,6 +524,7 @@ fn library_open_scan_due(state: State<'_, Mutex<Settings>>) -> Result<bool, Stri
 /// One scan pass over the selected sources. Only a complete enumeration (no
 /// traversal errors, not capped, and the sources/stamps still unchanged) may
 /// prune rows from the library table.
+#[allow(dead_code)]
 struct ScanPass {
     scanned: usize,
     removed: usize,
@@ -543,11 +580,13 @@ fn read_scan_settings_fresh(
     .unwrap_or(false)
 }
 
+#[allow(dead_code)]
 struct RawScan {
     scanned: Vec<library_scan::Scanned>,
     incomplete: bool,
 }
 
+#[allow(dead_code)]
 fn scan_raw_sources(sources: &[String], limit: usize) -> RawScan {
     let mut scanned: Vec<library_scan::Scanned> = Vec::new();
     let mut incomplete = false;
@@ -569,6 +608,7 @@ fn scan_raw_sources(sources: &[String], limit: usize) -> RawScan {
     RawScan { scanned, incomplete }
 }
 
+#[allow(dead_code)]
 fn apply_scan(
     conn: &rusqlite::Connection,
     raw: &RawScan,
@@ -681,9 +721,21 @@ async fn library_add_source(
         return Ok(library_sources_of(&lock(&state)));
     };
     let path = folder.to_string();
+    let already_present = lock(&state)
+        .library_sources
+        .iter()
+        .any(|kept| kept.eq_ignore_ascii_case(path.trim()));
     let (saved, ()) = with_settings_locked(&paths::settings_file(), state.inner(), |next| {
         add_library_source_to(next, &path)
     })?;
+    if !already_present {
+        bump_library_generation();
+        // Persist the change in the shared database too: a scan in another
+        // process that started before this add sees the new revision at
+        // commit, writes nothing, and retries with the saved source list.
+        let conn = history::open_default()?;
+        history::library_bump_source_revision(&conn)?;
+    }
     Ok(library_sources_of(&saved))
 }
 
@@ -714,133 +766,253 @@ fn library_remove_source(
             .retain(|kept| !kept.eq_ignore_ascii_case(path.trim()));
         Ok(())
     })?;
+    bump_library_generation();
+    // Review #13: rows only the removed folder covered leave the table
+    // now, so the grid the page refreshes next is already correct -- even
+    // when this was the last source. The revision bump and the prune are
+    // one transaction in the shared database: a scan in another process
+    // either committed before it (and its rows are pruned here) or
+    // commits after it (and sees the new revision, writes nothing).
+    let conn = history::open_default()?;
+    history::library_source_removed(&conn, &saved.library_sources)?;
     Ok(library_sources_of(&saved))
 }
 
 /// G4.1/G4.5: one scan of every source folder, then a TMDB lookup for the
 /// files without a match and a poster for each new match.
+///
+/// Review #12: the pass enumerates every source completely (no 5,000-file
+/// cap starving later folders) and prunes only after a complete pass;
+/// an unreadable subtree keeps the existing rows. Review #13: if the
+/// sources change mid-scan the pass aborts before writing and retries
+/// with the current list, so a removed folder cannot come back.
+///
+/// Cross-process (two gooseplayer.exe windows): each attempt first takes
+/// a scan epoch and the persisted source revision from the shared
+/// database, then loads the source list another process last saved to
+/// the settings file, and re-checks the revision. Enumeration runs with
+/// no database lock held; the writes land in `library_commit_scan`, one
+/// `BEGIN IMMEDIATE` transaction that re-validates the revision and the
+/// epoch before upserting and pruning. A source removal in the other
+/// process (bump + prune, also one immediate transaction) therefore
+/// serialises strictly before the commit — the commit sees the new
+/// revision and writes nothing — or strictly after it — the removal
+/// prunes whatever the scan just wrote. The in-process generation check
+/// below only abandons a doomed enumeration early.
 #[tauri::command]
 async fn library_scan(state: State<'_, Mutex<Settings>>) -> Result<ScanSummary, String> {
-    let fallback_settings = lock(&state).clone();
-    let settings_path = paths::settings_file();
-    let settings = crate::file_lock::with_file_lock(&settings_path, || {
-        Ok(if settings_path.exists() {
-            settings::load_from(&settings_path)
-        } else {
-            fallback_settings.clone()
-        })
-    })?;
-    let sources = settings.library_sources.clone();
-    if sources.is_empty() {
-        return Ok(ScanSummary {
-            scanned: 0,
-            matched: 0,
-            posters: 0,
-            removed: 0,
-            message: "No folder is in the library yet. Add one first.".into(),
-        });
-    }
-    // Capture the sources and their stamps BEFORE enumerating. A file added or
-    // a source changed during the scan makes this snapshot stale below.
-    let snapshot = capture_scan_snapshot(&settings);
-    let snapshot_for_scan = snapshot.clone();
-    let fallback_for_scan = settings.clone();
-    let settings_path_for_scan = settings_path.clone();
-    let test_run = guard::is_test_run();
-    let key = secrets::tmdb_load();
-    let base = tmdb::base_url(test_run);
-    let (result, complete) = tauri::async_runtime::spawn_blocking(move || {
-        let conn = history::open_default()?;
-        let raw = scan_raw_sources(&sources, library_scan::SCAN_LIMIT);
-        let fresh_before = read_scan_settings_fresh(
-            &settings_path_for_scan,
-            &fallback_for_scan,
-            &snapshot_for_scan,
-        );
-        let pass = apply_scan(&conn, &raw, fresh_before, || {
-            read_scan_settings_fresh(
+    // A scan is a pure function of the sources; retry a few times when
+    // they change underneath it (in this process or another).
+    for _attempt in 0..3 {
+        let generation = library_generation();
+        // Read the settings under the cross-process file lock so the source
+        // list and stamps snapshot is one consistent view (r2).
+        let fallback_settings = lock(&state).clone();
+        let settings_path = paths::settings_file();
+        let settings = crate::file_lock::with_file_lock(&settings_path, || {
+            Ok(if settings_path.exists() {
+                settings::load_from(&settings_path)
+            } else {
+                fallback_settings.clone()
+            })
+        })?;
+        let sources = settings.library_sources.clone();
+        if sources.is_empty() {
+            let conn = history::open_default()?;
+            let (_epoch, revision) = history::library_allocate_scan(&conn)?;
+            if history::library_prune_uncovered_at_revision(&conn, &sources, revision)? {
+                return Ok(ScanSummary {
+                    scanned: 0,
+                    matched: 0,
+                    posters: 0,
+                    removed: 0,
+                    message: "No folder is in the library yet. Add one first.".into(),
+                });
+            }
+            continue;
+        }
+        // Capture the sources and their stamps BEFORE enumerating. A file
+        // added or a source changed during the scan makes this snapshot
+        // stale below (r2), and the persisted revision/epoch fence in the
+        // shared database catches the same race across processes.
+        let snapshot = capture_scan_snapshot(&settings);
+        let snapshot_for_scan = snapshot.clone();
+        let fallback_for_scan = settings.clone();
+        let settings_path_for_scan = settings_path.clone();
+        let test_run = guard::is_test_run();
+        let key = secrets::tmdb_load();
+        let base = tmdb::base_url(test_run);
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let conn = history::open_default()?;
+            let (epoch, revision) = history::library_allocate_scan(&conn)?;
+            // Pair the source list with the revision: re-read the saved list
+            // under the file lock and require the revision to be unchanged.
+            // A mismatch means another process added/removed a source while
+            // this attempt was starting; the outer loop retries fresh.
+            let latest_sources = crate::file_lock::with_file_lock(&settings_path_for_scan, || {
+                Ok(if settings_path_for_scan.exists() {
+                    settings::load_from(&settings_path_for_scan).library_sources
+                } else {
+                    fallback_for_scan.library_sources.clone()
+                })
+            })?;
+            if latest_sources != snapshot_for_scan.sources
+                || history::library_source_revision(&conn)? != revision
+            {
+                return Ok::<Option<(ScanSummary, bool)>, String>(None);
+            }
+            // Enumerate every source completely (no file-count cap starving
+            // later folders); an unreadable subtree marks the pass
+            // incomplete so nothing is pruned (candidate Review #12, r2
+            // traversal status).
+            let mut scanned: Vec<library_scan::Scanned> = Vec::new();
+            let mut complete = true;
+            for source in &snapshot_for_scan.sources {
+                let outcome = library_scan::scan_folder_full(std::path::Path::new(source));
+                complete &= outcome.complete;
+                scanned.extend(outcome.files);
+                if library_generation() != generation {
+                    return Ok::<Option<(ScanSummary, bool)>, String>(None);
+                }
+            }
+            // Overlapping roots must not index the same file twice.
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            scanned.retain(|file| {
+                seen.insert(library::same_file_key(std::path::Path::new(&file.path)))
+            });
+            if library_generation() != generation {
+                return Ok::<Option<(ScanSummary, bool)>, String>(None);
+            }
+            let fresh_before = read_scan_settings_fresh(
                 &settings_path_for_scan,
                 &fallback_for_scan,
                 &snapshot_for_scan,
-            )
-        })?;
-        let mut matched = 0usize;
-        let mut posters = 0usize;
-        let mut message = if pass.incomplete {
-            "Some folders could not be read or the scan reached its limit, so nothing was removed from the library.".to_string()
-        } else {
-            String::new()
-        };
-        if !key.trim().is_empty() {
-            let mut limiter = tmdb::Limiter::new();
-            let refresh_before = now_ms() - history::TMDB_REFRESH_MS;
-            let waiting =
-                history::library_needing_match(&conn, tmdb::CALLS_PER_SCAN as i64, refresh_before)?;
-            for (id, title, kind) in waiting {
-                if limiter.exhausted() {
-                    append_message(&mut message, &tmdb::Failure::LimitReached.message());
-                    break;
-                }
-                match tmdb::search(&mut limiter, &base, &key, &kind, &title, None) {
-                    Ok(Some(found)) => {
-                        let mut poster = String::new();
-                        if let Some(path) = &found.poster_path {
-                            match tmdb::checked_poster_url(&tmdb::image_base(test_run), path, test_run)
-                                .and_then(|url| tmdb::download_poster(&url))
-                            {
-                                Ok(bytes) => {
-                                    let file = tmdb::poster_file(found.id);
-                                    if std::fs::write(&file, &bytes).is_ok() {
-                                        poster = file
-                                            .file_name()
-                                            .map(|name| name.to_string_lossy().to_string())
-                                            .unwrap_or_default();
-                                        posters += 1;
-                                    }
-                                }
-                                Err(error) => {
-                                    append_message(&mut message, &error);
-                                }
-                            }
-                        }
-                        history::library_set_match(&conn, id, found.id, &poster, None, None)?;
-                        matched += 1;
-                    }
-                    Ok(None) => {}
-                    Err(failure) => {
-                        append_message(&mut message, &failure.message());
+            );
+            let effective_complete = complete && fresh_before;
+            // One transaction validates the epoch + source revision and
+            // applies every upsert and the prune atomically (see
+            // `library_commit_scan`). Nothing was written before this
+            // point, so a stale scan leaves no partial rows and prunes
+            // nothing; the outer loop retries it fresh.
+            let commit_files: Vec<history::LibraryScanFile> = scanned
+                .iter()
+                .map(|file| history::LibraryScanFile {
+                    path: file.path.clone(),
+                    title: file.title.clone(),
+                    kind: file.kind.clone(),
+                    year: file.year,
+                    size: file.size,
+                    file_time: file.file_time,
+                })
+                .collect();
+            let removed = match history::library_commit_scan(
+                &conn, epoch, revision, &commit_files, effective_complete,
+            )? {
+                Some(removed) => removed,
+                None => return Ok::<Option<(ScanSummary, bool)>, String>(None),
+            };
+            let mut matched = 0usize;
+            let mut posters = 0usize;
+            let mut message = if effective_complete {
+                String::new()
+            } else {
+                "Some folders could not be read, changed during the scan, or the scan was incomplete, so nothing was removed from the library.".to_string()
+            };
+            if !key.trim().is_empty() {
+                let mut limiter = tmdb::Limiter::new();
+                let refresh_before = now_ms() - history::TMDB_REFRESH_MS;
+                let waiting = history::library_needing_match(
+                    &conn,
+                    tmdb::CALLS_PER_SCAN as i64,
+                    refresh_before,
+                )?;
+                for (id, title, kind) in waiting {
+                    if limiter.exhausted() {
+                        append_message(&mut message, &tmdb::Failure::LimitReached.message());
                         break;
                     }
+                    match tmdb::search(&mut limiter, &base, &key, &kind, &title, None) {
+                        Ok(Some(found)) => {
+                            let mut poster = String::new();
+                            if let Some(path) = &found.poster_path {
+                                match tmdb::checked_poster_url(&tmdb::image_base(test_run), path, test_run)
+                                    .and_then(|url| tmdb::download_poster(&url))
+                                {
+                                    Ok(bytes) => {
+                                        let file = tmdb::poster_file(found.id);
+                                        if std::fs::write(&file, &bytes).is_ok() {
+                                            poster = file
+                                                .file_name()
+                                                .map(|name| name.to_string_lossy().to_string())
+                                                .unwrap_or_default();
+                                            posters += 1;
+                                        }
+                                    }
+                                    Err(error) => {
+                                        append_message(&mut message, &error);
+                                    }
+                                }
+                            }
+                            history::library_set_match(&conn, id, found.id, &poster, None, None)?;
+                            matched += 1;
+                        }
+                        Ok(None) => {}
+                        Err(failure) => {
+                            append_message(&mut message, &failure.message());
+                            break;
+                        }
+                    }
                 }
+            } else if !scanned.is_empty() {
+                append_message(&mut message, &tmdb::Failure::NoKey.message());
             }
-        } else if pass.scanned > 0 {
-            append_message(&mut message, &tmdb::Failure::NoKey.message());
-        }
-        let fresh_final = read_scan_settings_fresh(
-            &settings_path_for_scan,
-            &fallback_for_scan,
-            &snapshot_for_scan,
-        );
-        if !fresh_final {
-            append_message(
-                &mut message,
-                "The folders changed during the scan; the library will be rescanned next time.",
+            let fresh_final = read_scan_settings_fresh(
+                &settings_path_for_scan,
+                &fallback_for_scan,
+                &snapshot_for_scan,
             );
+            if !fresh_final {
+                append_message(
+                    &mut message,
+                    "The folders changed during the scan; the library will be rescanned next time.",
+                );
+            }
+            let summary = ScanSummary {
+                scanned: scanned.len(),
+                matched,
+                posters,
+                removed,
+                message,
+            };
+            Ok::<Option<(ScanSummary, bool)>, String>(Some((
+                summary,
+                effective_complete && fresh_final,
+            )))
+        })
+        .await
+        .map_err(|error| format!("The scan failed: {error}"))??;
+        match result {
+            Some((summary, complete)) => {
+                // Record the stamps only after a complete, still-fresh
+                // committed scan (r2); an incomplete scan stays due.
+                record_scan_stamps_after(&state, complete, &settings_path, Some(&snapshot))?;
+                return Ok(summary);
+            }
+            None => continue,
         }
-        // A unit test of the scan keeps its rows on this connection.
-        let summary = ScanSummary {
-            scanned: pass.scanned,
-            matched,
-            posters,
-            removed: pass.removed,
-            message,
-        };
-        Ok::<(ScanSummary, bool), String>((summary, !pass.incomplete && fresh_final))
+    }
+    // The folders kept changing under the scan: reconcile against the
+    // current list so nothing a removed folder covered stays behind.
+    let sources = library_sources_shared(&state);
+    let conn = history::open_default()?;
+    history::library_prune_uncovered(&conn, &sources)?;
+    Ok(ScanSummary {
+        scanned: 0,
+        matched: 0,
+        posters: 0,
+        removed: 0,
+        message: "The library folders changed while scanning. Scan again to finish.".into(),
     })
-    .await
-    .map_err(|error| format!("The scan failed: {error}"))??;
-    record_scan_stamps_after(&state, complete, &settings_path, Some(&snapshot))?;
-    Ok(result)
 }
 
 /// G4.7: one page of the grid.
@@ -920,6 +1092,12 @@ fn library_set_match_choice(
             .unwrap_or_default();
     }
     let conn = history::open_default()?;
+    // Review #14: never write a correction onto a different film. The
+    // entry the editor opened must still be there; if it was removed,
+    // the page asks the user to reopen Fix match instead of guessing.
+    if history::library_get(&conn, id).is_none() {
+        return Err("That library entry is gone. Close this and reopen Fix match.".into());
+    }
     history::library_set_match(
         &conn,
         id,

@@ -1,6 +1,8 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
 
+  const gooseIcon = new URL("../lib/assets/gooseplayer-icon.svg", import.meta.url).href;
+
   export interface ContinueWatchingItem {
     id: string;
     title: string;
@@ -100,7 +102,7 @@
 >
   <nav class="start-nav" data-tauri-drag-region aria-label="Start screen">
     <div class="brand">
-      <span class="brand-dot" aria-hidden="true"></span>
+      <img class="brand-logo" src={gooseIcon} alt="" aria-hidden="true" draggable="false" />
       <span>GoosePlayer</span>
     </div>
     <div class="nav-actions">
@@ -241,12 +243,11 @@
     letter-spacing: -0.02em;
   }
 
-  .brand-dot {
-    width: 13px;
-    height: 13px;
-    border-radius: 50%;
-    background: var(--accent, #f5b45c);
-    box-shadow: 0 0 16px var(--accent, #f5b45c);
+  .brand-logo {
+    width: 30px;
+    height: 30px;
+    flex: none;
+    filter: var(--goose-ink) drop-shadow(0 0 8px var(--accent, #f5b45c));
   }
 
   .nav-actions,
@@ -301,7 +302,11 @@
     flex: 1;
     display: flex;
     flex-direction: column;
-    justify-content: center;
+    /* Safe centering: when a short window makes the content taller than
+       the row area, plain centering clips the top above the scroll
+       origin; `safe` falls back to start alignment so every tile stays
+       reachable by scrolling. */
+    justify-content: safe center;
     gap: 22px;
     padding: 30px clamp(24px, 6vw, 90px);
     min-height: 0;
@@ -472,7 +477,10 @@
       flex: none;
     }
     .tile-row > div {
-      flex-basis: 160px;
+      flex-basis: clamp(128px, 22vw, 180px);
+    }
+    .tile-picture {
+      max-height: 24vh;
     }
     .start-hero h1 {
       font-size: 32px;

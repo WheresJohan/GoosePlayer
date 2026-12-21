@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
+  import { PhysicalPosition } from "@tauri-apps/api/dpi";
   import { player } from "./lib/player.svelte";
   import {
     closeDialog,
@@ -28,8 +29,7 @@
   import QuickSettingsDrawer from "./components/QuickSettingsDrawer.svelte";
   import HistoryPanel from "./components/HistoryPanel.svelte";
   import QueuePanel from "./components/QueuePanel.svelte";
-  import { queueStore } from "./lib/queueStore";
-import OcrOverlay from "./components/OcrOverlay.svelte";
+  import OcrOverlay from "./components/OcrOverlay.svelte";
   import SleepTimerMenu from "./components/SleepTimerMenu.svelte";
   import FolderBrowser from "./components/FolderBrowser.svelte";
   import LibraryView from "./components/LibraryView.svelte";
@@ -54,10 +54,40 @@ import OcrOverlay from "./components/OcrOverlay.svelte";
   let clickTimer: ReturnType<typeof setTimeout> | null = null;
   const hold = new HoldState();
   let holdChord: string | null = null;
+  // Screen coordinates, not client ones: once the window is moved under the
+  // pointer, client coordinates stop changing, so only screenX/screenY keep
+  // tracking the hand for the rest of the drag.
   let pointerStart: { x: number; y: number } | null = null;
+  let dragOrigin: { x: number; y: number } | null = null;
+  let dragScale = 1;
   let dragging = false;
   let suppressClick = false;
   let clock = $state(Date.now());
+
+  // Recent-video thumbnails: one frame per local continue-watching tile,
+  // grabbed by the thumbnail engine at the resume point (or a tenth in
+  // when there is no point yet) and cached there by file identity.
+  let recentThumbs = $state<Record<string, string>>({});
+  const recentThumbRequested = new Set<string>();
+  $effect(() => {
+    for (const entry of player.history) {
+      if (entry.kind === "url" || entry.source.includes("://")) continue;
+      if (recentThumbRequested.has(entry.source)) continue;
+      recentThumbRequested.add(entry.source);
+      const at =
+        entry.duration > 0
+          ? entry.position > 0
+            ? Math.min(entry.position, entry.duration * 0.9)
+            : entry.duration * 0.1
+          : entry.position;
+      void api
+        .thumbAt(entry.source, at)
+        .then((url) => {
+          if (url) recentThumbs = { ...recentThumbs, [entry.source]: url };
+        })
+        .catch(() => undefined);
+    }
+  });
 
   const startItems = $derived(
     player.history.map((entry) => ({
@@ -66,6 +96,7 @@ import OcrOverlay from "./components/OcrOverlay.svelte";
       progress: entry.duration > 0 ? Math.min(1, Math.max(0, entry.position / entry.duration)) : 0,
       positionLabel: entry.duration > 0 ? `${formatTime(entry.position)} of ${formatTime(entry.duration)}` : "",
       sublabel: entry.kind === "url" ? "Link" : "File",
+      backdrop: recentThumbs[entry.source] ?? "",
     })),
   );
 
@@ -192,7 +223,7 @@ import OcrOverlay from "./components/OcrOverlay.svelte";
     if (ui.pinned) return;
     if (hideTimer) clearTimeout(hideTimer);
     hideTimer = setTimeout(() => {
-      if (!ui.popover && !ui.dialog && !ui.dockHovered && player.hasFile) {
+      if (!ui.popover && !ui.dialog && !ui.dockHovered && player.hasFile && !player.youtubeOpen) {
         ui.controlsVisible = false;
       }
     }, 2000);
@@ -330,19 +361,51 @@ import OcrOverlay from "./components/OcrOverlay.svelte";
       beginHold("mouse");
       return;
     }
+    // Mouse back/forward buttons seek, like J and L.
+    if (event.button === 3 || event.button === 4) {
+      if (!isUi(event.target) && player.hasFile && !player.youtubeOpen) {
+        void player.seekBy(event.button === 3 ? -10 : 10);
+      }
+      return;
+    }
     if (event.button !== 0) return;
     if (isUi(event.target) || !player.hasFile) return;
-    pointerStart = { x: event.clientX, y: event.clientY };
+    pointerStart = { x: event.screenX, y: event.screenY };
     dragging = false;
+    dragOrigin = null;
+    // Moving the window by hand, from the press point: startDragging() only
+    // works inside the press itself, by which time a click is already a drag,
+    // so the window follows these moves itself past the click threshold.
+    if (!ui.fullscreen && !ui.maximized) {
+      const win = getCurrentWindow();
+      void Promise.all([win.outerPosition(), win.scaleFactor(), win.isMaximized()])
+        .then(([position, scale, maximized]) => {
+          if (maximized) return;
+          dragOrigin = { x: position.x, y: position.y };
+          dragScale = scale;
+        })
+        .catch(() => undefined);
+    }
+    try {
+      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    } catch {
+      /* the stage already fills the window */
+    }
   }
 
   function stagePointerMove(event: PointerEvent) {
     if (!pointerStart) return;
-    if (!dragging && Math.hypot(event.clientX - pointerStart.x, event.clientY - pointerStart.y) > 6) {
+    const dx = event.screenX - pointerStart.x;
+    const dy = event.screenY - pointerStart.y;
+    if (!dragging && Math.hypot(dx, dy) > 6) {
       dragging = true;
-      if (!ui.fullscreen) {
-        void getCurrentWindow().startDragging().catch(() => undefined);
-      }
+    }
+    if (dragging && dragOrigin && !ui.fullscreen && !ui.maximized) {
+      void getCurrentWindow()
+        .setPosition(
+          new PhysicalPosition(Math.round(dragOrigin.x + dx * dragScale), Math.round(dragOrigin.y + dy * dragScale)),
+        )
+        .catch(() => undefined);
     }
   }
 
@@ -354,6 +417,7 @@ import OcrOverlay from "./components/OcrOverlay.svelte";
     if (!pointerStart) return;
     const wasDragging = dragging;
     pointerStart = null;
+    dragOrigin = null;
     dragging = false;
     if (wasDragging) {
       suppressClick = true;
@@ -557,7 +621,10 @@ import OcrOverlay from "./components/OcrOverlay.svelte";
             ⤢
           </button>
         </div>
-      {:else}
+      {:else if !player.youtubeOpen}
+        <!-- While YouTube is open its bar is the top menu: the native view
+             starts under that strip, so the player's own top bar would sit
+             half under it and half under the YouTube bar. -->
         <TopBar />
       {/if}
       <ResizeHandles />
@@ -580,11 +647,16 @@ import OcrOverlay from "./components/OcrOverlay.svelte";
         abA={player.abA}
         abB={player.abB}
         subtitleActive={player.selectedSubtitle !== null}
+        hasNext={player.hasNext}
         visible={ui.controlsVisible || ui.dockHovered || ui.pinned}
         dockPosition={player.settings.dockPosition}
         dockOpacity={player.settings.dockOpacity}
         dockScale={player.settings.dockSize}
         onPlay={() => void player.togglePlay()}
+        onPrevFile={() => void player.prevFile()}
+        onNextFile={() => void player.nextFile()}
+        onBack={() => void player.seekBy(-10)}
+        onForward={() => void player.seekBy(10)}
         onSeek={(seconds) => void player.seekTo(seconds)}
         onTime={() => openDialog("goTo")}
         onVolume={() => openPopover("volume")}
@@ -657,13 +729,7 @@ import OcrOverlay from "./components/OcrOverlay.svelte";
   {:else if ui.dialog === "queue"}
     <div class="sheet-scrim" role="presentation" onmousedown={(event) => { if (event.target === event.currentTarget) closeDialog(); }}>
       <div class="sheet" role="dialog" aria-label="Play queue">
-        <QueuePanel
-          onplay={(index) => {
-            closeDialog();
-            void queueStore.play(index);
-          }}
-          onclose={closeDialog}
-        />
+        <QueuePanel onclose={closeDialog} />
       </div>
     </div>
   {:else if ui.dialog === "sleep"}
@@ -726,6 +792,8 @@ import OcrOverlay from "./components/OcrOverlay.svelte";
   .stage {
     position: fixed;
     inset: 0;
+    /* A press that turns into a window drag must not be cancelled as a scroll. */
+    touch-action: none;
   }
 
   .loading {

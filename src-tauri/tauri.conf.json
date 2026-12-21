@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "GoosePlayer",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "identifier": "com.goose.gooseplayer",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -34,10 +34,12 @@
     "targets": "all",
     "createUpdaterArtifacts": true,
     "resources": {
+      "icons/icon.ico": "gooseplayer-outline.ico",
       "lib/libmpv-2.dll": "lib/libmpv-2.dll",
       "lib/libmpv-wrapper.dll": "lib/libmpv-wrapper.dll",
       "lib/cacert.pem": "lib/cacert.pem",
       "lib/vcruntime140.dll": "vcruntime140.dll",
+      "../LICENSE": "LICENSE",
       "../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
       "../licenses/APP.txt": "licenses/APP.txt",
       "../licenses/ENGINE.txt": "licenses/ENGINE.txt",
@@ -55,6 +57,8 @@
     ],
     "windows": {
       "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
         "installerHooks": "installer-hooks.nsh"
       }
     }
