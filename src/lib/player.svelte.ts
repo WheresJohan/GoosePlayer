@@ -88,6 +88,7 @@ import {
 } from "./types";
 
 type MpvEventShape = {
+  playlist_entry_id?: number;
   event?: string;
   name?: string;
   data?: unknown;
@@ -225,9 +226,19 @@ class Player {
   private playbackSession = 0;
   private pendingResume: { session: number; source: string; position: number } | null = null;
   private requestedSeek: { path: string; position: number } | null = null;
+  /** The path of an old Recent entry that is being opened: its position counts
+   * only if the file that loads can be that video. */
+  private legacyOpen: string | null = null;
   private explicitSeek: { session: number; source: string; position: number } | null = null;
-  private pendingSubtitles: string[] = [];
-  private endedHandled = false;
+  /** The path the Library is about to open; the next `openPaths` takes it. */
+  libraryOpen: string | null = null;
+  private playRequest = 0;
+  private detachedHandled = false;
+  private get endedHandled() { return this.engineLoad?.handled ?? (this.engineLoad ? false : this.detachedHandled); }
+  private set endedHandled(value: boolean) {
+    if (this.engineLoad) this.engineLoad.handled = value;
+    else this.detachedHandled = value;
+  }
   private countdownDismissed = false;
   private holdPreviousSpeed: number | null = null;
   private cropSamples = 0;
@@ -391,7 +402,8 @@ class Player {
       if (boot.args.includes("--controls=shown")) ui.pinned = true;
       const fileArg = boot.args.find((arg) => !arg.startsWith("-"));
       if (fileArg) {
-        await this.openPath(fileArg);
+        const disk = boot.args.find((arg) => arg.startsWith("--disk="))?.slice(7);
+        await this.openPath(fileArg, disk ? `disk:${disk}` : undefined);
       }
       ui.ready = true;
     } catch (error) {
@@ -417,20 +429,145 @@ class Player {
     ui.theme = applied.theme;
   }
 
+  private nextAttempt = 0;
+  private engineLoad: {
+    attempt: number;
+    session: number;
+    owner?: import("./engine").PlaybackOwner | null;
+    subtitles?: string[];
+    earlyErrors?: Set<number>;
+    warnedUnknown?: boolean;
+    needsRestart?: boolean;
+    generation?: number;
+    checks?: number;
+    checking?: boolean;
+    handled?: boolean;
+  } | null = null;
+
+  private bindLoad(attempt: number, result: import("./engine").LoadResult) {
+    const load = this.engineLoad;
+    if (!load || load.attempt !== attempt || load.session !== this.playbackSession) return false;
+    if (result === "skipped" || (result && typeof result === "object" &&
+        (result.attempt !== attempt || result.session !== load.session))) {
+      this.engineLoad = null;
+      return false;
+    }
+    load.owner = result && typeof result === "object" ? result : null;
+    if (load.owner && load.earlyErrors?.has(load.owner.entry)) {
+      this.onPlaybackError();
+      return false;
+    }
+    if (!load.owner && (load.earlyErrors?.size || load.warnedUnknown)) this.unknownError();
+    load.earlyErrors = undefined;
+    void this.confirmEnd(); // A short clip may already have ended.
+    return true;
+  }
+
+  private unknownError() {
+    const load = this.engineLoad;
+    if (!load) return;
+    if (load.owner === null) this.endLoadWork();
+    if (load.warnedUnknown) return;
+    load.warnedUnknown = true;
+    notify("A playback error could not be linked to a file. The queue is unchanged.", { tone: "warn" });
+  }
+
+  private intentAck = Promise.resolve(false);
+  private planning: { attempt: number } | null = null;
+
+  private async planReplacement(plan: () => Promise<boolean>) {
+    const ticket = this.planning = { attempt: this.engineLoad?.attempt ?? 0 };
+    this.changeIntent();
+    let opened = false;
+    try {
+      opened = await plan();
+      return opened;
+    } finally {
+      if (this.planning === ticket) {
+        this.planning = null;
+        const load = this.engineLoad;
+        if (load?.attempt === ticket.attempt) {
+          // A failed replacement must not act on an end reached during the
+          // open. Require a live non-EOF sample before accepting another end.
+          // Successful subtitle and new-window opens leave playback alone.
+          const restart = !opened && !this.ended && !load.needsRestart;
+          this.changeIntent(restart);
+          if (restart) load.checks = 8;
+          void this.rearm();
+          void this.confirmEnd();
+        }
+      }
+    }
+  }
+
+  private changeIntent(restart = false) {
+    const intent = ++this.playbackIntent;
+    const load = this.engineLoad;
+    if (load && restart) {
+      load.generation = intent;
+      load.checks = 0; // Wait for this seek command to return.
+      load.needsRestart = true;
+    }
+    if (!this.ended) this.endedHandled = false;
+    const attempt = this.planning ? 0 : load?.attempt ?? 0;
+    this.intentAck = api.playbackIntent(attempt, intent, load?.generation ?? 0);
+  }
+
+  // Progress is only a hint. Limit probes and never overlap on this attempt.
+  private async rearm() {
+    const load = this.engineLoad;
+    const intent = this.playbackIntent;
+    if (this.planning || !load?.needsRestart || !load.owner || !load.checks || load.checking || this.endedHandled) return;
+    load.checks--;
+    load.checking = true;
+    try {
+      if (await this.intentAck !== true || this.playbackIntent !== intent) return;
+      const state = await api.playbackState(load.owner, intent, load.generation ?? 0);
+      if (state === false && this.engineLoad === load && this.playbackIntent === intent && !this.endedHandled) {
+        load.needsRestart = false;
+      }
+    } finally {
+      load.checking = false;
+    }
+  }
+
+  private async confirmEnd() {
+    const load = this.engineLoad;
+    if (this.planning || !load?.owner || load.session !== this.playbackSession || load.needsRestart || this.endedHandled) return;
+    const intent = this.playbackIntent;
+    if (await this.intentAck !== true || this.playbackIntent !== intent) return;
+    if (await api.playbackState(load.owner, intent, load.generation ?? 0) === true && this.engineLoad === load &&
+        load.session === this.playbackSession && intent === this.playbackIntent && !load.needsRestart) {
+      await this.onEnded(load.owner);
+    }
+  }
+
   private handleEvent(event: MpvEventShape) {
     switch (event.event) {
       case "start-file":
-        this.loading = true;
+        if (this.path && !this.endedHandled) this.loading = true;
         break;
       case "file-loaded":
-        void this.onFileLoaded();
+        if (!this.endedHandled) void this.onFileLoaded();
         break;
       case "end-file":
         if (event.reason === "eof") {
-          void this.onEnded();
+          if (this.engineLoad?.owner && event.playlist_entry_id === this.engineLoad.owner.entry) void this.confirmEnd();
         } else if (event.reason === "error") {
-          this.onPlaybackError();
+          const load = this.engineLoad;
+          if (!this.path || !load || load.session !== this.playbackSession) return;
+          const id = event.playlist_entry_id;
+          if (id == null || !Number.isSafeInteger(id) || id <= 0 || load.owner === null) {
+            this.unknownError();
+          } else if (load.owner === undefined) {
+            (load.earlyErrors ??= new Set()).add(id);
+          } else if (load.owner.entry === id) {
+            this.onPlaybackError();
+          }
         }
+        break;
+      case "playback-restart":
+        void this.rearm();
         break;
       case "property-change":
         this.onProperty(String(event.name ?? ""), event.data);
@@ -451,6 +588,7 @@ class Player {
         break;
       case "time-pos":
         if (!this.seeking && typeof data === "number") {
+          void this.rearm();
           this.position = data;
           this.updateCountdown();
           this.noteHistory(data);
@@ -470,11 +608,8 @@ class Player {
         if (typeof data === "number") this.speed = data;
         break;
       case "eof-reached":
-        if (data === true) void this.onEnded();
-        else if (data === false) {
-          this.ended = false;
-          this.endedHandled = false;
-        }
+        if (data === true) void this.confirmEnd();
+        else if (data === false) void this.rearm();
         break;
       case "chapter":
         if (typeof data === "number") this.chapter = data;
@@ -509,6 +644,7 @@ class Player {
   }
 
   private async onFileLoaded() {
+    if (!this.path) return;
     const session = this.playbackSession;
     const source = this.path;
     this.loading = false;
@@ -565,17 +701,32 @@ class Player {
       if (!this.sessionCurrent(session, source)) return;
     }
 
-    if (this.pendingSubtitles.length) {
-      for (const subtitle of this.pendingSubtitles) {
+    const load = this.engineLoad;
+    if (load?.session === session && load.subtitles?.length) {
+      const subtitles = load.subtitles;
+      load.subtitles = undefined;
+      for (const subtitle of subtitles) {
         if (!this.sessionCurrent(session, source)) return;
         await this.addSubtitle(subtitle);
         if (!this.sessionCurrent(session, source)) return;
       }
-      this.pendingSubtitles = [];
     }
 
-    const resumeNotice = this.pendingResume;
+    let resumeNotice = this.pendingResume;
     this.pendingResume = null;
+    const asked = this.legacyOpen === source;
+    this.legacyOpen = null;
+    if (!resumeNotice && !this.explicitSeek && !isStreamUrl(source) && (asked || this.settings.resumeEnabled)) {
+      const old = await api.legacyResume(source, duration, asked).catch(() => null);
+      if (!this.sessionCurrent(session, source)) return;
+      if (old?.position) resumeNotice = { session, source, position: old.position };
+      else if (old?.different) {
+        notify("The file at this path is another video than the one in Recent, so it starts at the beginning. The old entry is kept.", {
+          tone: "warn",
+          ms: 8000,
+        });
+      }
+    }
     if (
       resumeNotice !== null &&
       resumeNotice.session === session &&
@@ -614,9 +765,10 @@ class Player {
   /** mpv gave up on the file or link: say so and go back to a usable window. */
   private onPlaybackError() {
     const message = playbackErrorMessage(this.path);
+    this.engineLoad = null;
     this.playbackSession += 1;
     this.filterRestoreToken += 1;
-    this.playbackIntent += 1;
+    this.changeIntent();
     this.completionRestart = null;
     dismissResumedToasts();
     this.pendingResume = null;
@@ -628,12 +780,26 @@ class Player {
     this.endedHandled = false;
     if (this.path) this.failedEntries.add(this.path);
     notify(message, { tone: "warn", ms: 3200 });
+    void this.playUntried();
+  }
+
+  /** The next file that has not failed, else the start screen. A Library file
+   * refused by `libraryFileHere` never starts, so no engine error follows it. */
+  private async playUntried() {
     const next = nextUntriedIndex(this.queueState, this.failedEntries);
-    if (next !== null) {
-      void this.playIndex(next);
+    if (next === null) {
+      this.showStartScreen();
       return;
     }
-    this.showStartScreen();
+    const session = this.playbackSession;
+    const { path } = this.queue[next];
+    const start = this.playIndex(next);
+    const request = this.playRequest;
+    await start;
+    // A start that was let through has a new session; a newer one, a new request.
+    if (session !== this.playbackSession || request !== this.playRequest) return;
+    this.failedEntries.add(path);
+    await this.playUntried();
   }
 
   private endLoadWork() {
@@ -641,10 +807,11 @@ class Player {
     this.loadWork = null;
   }
 
-  private showStartScreen() {
+  private showStartScreen(keepQueue = false) {
+    this.engineLoad = null;
     this.playbackSession += 1;
     this.filterRestoreToken += 1;
-    this.playbackIntent += 1;
+    this.changeIntent();
     this.completionRestart = null;
     dismissResumedToasts();
     this.endLoadWork();
@@ -656,9 +823,11 @@ class Player {
     this.name = "";
     this.title = "";
     this.live = false;
-    this.queue = [];
-    this.queueIndex = -1;
-    queueStore.clearPlayback();
+    if (!keepQueue) {
+      this.queue = [];
+      this.queueIndex = -1;
+      queueStore.clearPlayback();
+    }
     this.failedEntries.clear();
     this.folder = null;
     this.paused = true;
@@ -718,7 +887,8 @@ class Player {
     this.audioDevices = devices;
   }
 
-  private async onEnded() {
+  private async onEnded(owner?: import("./engine").PlaybackOwner) {
+    if (!this.path) return;
     if (this.endedHandled) return;
     const session = this.playbackSession;
     const source = this.path;
@@ -729,12 +899,38 @@ class Player {
       // A short clip can end while the detection is still running.
       await this.finishAutoCrop(bboxRect(this.cropBoxes));
     }
+    // A removed disk ends the file like its last frame does.
+    const lost =
+      !isStreamUrl(source) && await api.sourceLost(source).catch(() => null);
     // The source, session or playback intent may have changed while crop work
     // was pending; a stale completion must not touch the new state.
     if (
       !this.sessionCurrent(session, source) ||
       playbackIntent !== this.playbackIntent
     ) {
+      return;
+    }
+    if (owner && typeof lost !== "boolean") {
+      this.endedHandled = false;
+      return;
+    }
+    if (owner) {
+      const confirmed = await api.playbackState(owner, playbackIntent, this.engineLoad?.generation ?? 0);
+      if (!this.sessionCurrent(session, source) || this.engineLoad?.owner !== owner ||
+          playbackIntent !== this.playbackIntent) return;
+      if (confirmed !== true) {
+        this.endedHandled = false;
+        return;
+      }
+      this.engineLoad.needsRestart = true;
+    }
+    if (lost) {
+      notify(
+        `Stopped: the disk with ${this.name} was disconnected. Your place in the video is kept. ` +
+          "Connect the disk and open the video again.",
+        { tone: "warn", ms: 8000 },
+      );
+      await this.goHome();
       return;
     }
     this.ended = true;
@@ -813,21 +1009,49 @@ class Player {
     }
   }
 
-  async openAt(path: string, position: number | null): Promise<boolean> {
-    this.requestedSeek = position && position > 1 ? { path, position } : null;
-    return await this.openPath(path);
+  /** `volume` is the disk of a history entry, empty when the entry has none. */
+  async openAt(path: string, position: number | null, volume?: string): Promise<boolean> {
+    const seek = position && position > 1 ? { path, position } : null;
+    if (isStreamUrl(path)) {
+      this.requestedSeek = seek;
+      return await this.openPath(path);
+    }
+    const from = volume === undefined ? undefined : volume ? (`disk:${volume}` as const) : "recent";
+    return await this.openPath(path, from, volume === "" ? null : seek);
   }
 
   /** Whether this open actually succeeded. Failures are already reported
    * (a notice); callers such as the folder browser use the outcome to decide
    * whether to close, instead of guessing from `hasFile`, which an earlier
    * file can leave true. */
-  async openPath(path: string): Promise<boolean> {
+  async openPath(
+    path: string,
+    from?: "library" | "recent" | `disk:${string}`,
+    seek: { path: string; position: number } | null = null,
+    subtitles: string[] = [],
+  ): Promise<boolean> {
     const target = path.trim();
     if (!target) return false;
+    return this.planReplacement(() => this.planPath(target, from, seek, subtitles));
+  }
+
+  private async planPath(target: string, from: "library" | "recent" | `disk:${string}` | undefined,
+                         seek: { path: string; position: number } | null, subtitles: string[]): Promise<boolean> {
+    const request = ++this.playRequest;
+    const session = this.playbackSession;
+    // Disk labels can finish in the meantime. Only a change of occurrences counts as an edit.
+    const entries = queueStore.state.entries;
+    const stale = () =>
+      request !== this.playRequest || session !== this.playbackSession ||
+      entries.length !== queueStore.state.entries.length ||
+      entries.some((entry, index) => entry.uid !== queueStore.state.entries[index].uid);
+    // Before anything else: a refusal must leave the queue as it is.
+    if (from && (!(await this.fileHere(target, from)) || stale())) return false;
     if (this.hasFile && this.settings.openInNewWindow && !isStreamUrl(target)) {
       try {
-        await api.openInNewWindow(target);
+        const disk = from?.startsWith("disk:") ? from.slice(5) : await this.diskOf(target);
+        if (stale()) return false;
+        await api.openInNewWindow(target, disk);
         notify("Opened in a new window");
         return true;
       } catch (error) {
@@ -836,43 +1060,92 @@ class Player {
     }
     try {
       if (isStreamUrl(target)) {
-        return await this.openLink(target);
+        return await this.openLink(target, subtitles);
       }
       const plan = await api.planOpen(target);
+      if (stale()) return false;
       if (plan.kind === "subtitle") {
         return await this.addSubtitle(target);
       }
       if (plan.kind === "playlist") {
-        return await this.openPlaylistFile(target);
+        return await this.openPlaylistFile(target, stale, subtitles);
       }
       if (plan.kind === "url") {
-        return await this.openLink(target);
+        return await this.openLink(target, subtitles);
       }
-      return await this.loadQueue(plan);
+      if (from === "library") plan.queue = plan.queue.map((item) => ({ ...item, kind: "library" }));
+      const selected = plan.queue[plan.index];
+      if (!selected) return false;
+      // Recheck the actual selection before replacing or persisting the live queue.
+      if (from) {
+        if (!(await this.fileHere(selected.path, from)) || stale()) return false;
+        if (from.startsWith("disk:")) selected.kind = from as `disk:${string}`;
+      }
+      // Only a local start consumes these. No await before playItem takes the seek.
+      this.requestedSeek = seek;
+      this.legacyOpen = from === "recent" ? target : null;
+      return await this.loadQueue(plan, !!from, subtitles);
     } catch (error) {
       notify(String(error), { tone: "warn" });
       return false;
     }
   }
 
+  /** Whether a file is on the disk it was queued or listed from ("disk:…"), or
+   * else on the disk its Library folder was tracked on. Another disk under the same letter can hold a different video at the same path,
+   * whose position would then be saved as this one's. Asked at every start, so
+   * a disk that changed in the meantime is noticed too. Files opened from
+   * Folders, a dialog or a drop are not asked about. */
+  private async fileHere(path: string, kind: string): Promise<boolean> {
+    try {
+      let away: string | undefined;
+      if (kind.startsWith("disk:")) {
+        const disks = await api.sourceDisks([path]);
+        if (disks && disks[0] !== kind.slice(5)) away = path;
+      } else {
+        // Without a recorded disk, only a tracked folder can tell.
+        away = (await api.libraryOfflineSources(path))?.[0];
+      }
+      if (!away) return true;
+      notify(
+        `Not played: ${away} is not connected, or another disk now has its place. ` +
+          "Connect the original disk and try again. To play what is there now, open it from Folders.",
+        { tone: "warn", ms: 8000 },
+      );
+    } catch (error) {
+      notify(String(error), { tone: "warn" });
+    }
+    return false;
+  }
+
   /** Whether this open actually succeeded; see `openPath`. */
   async openPaths(paths: string[]): Promise<boolean> {
+    const library = this.libraryOpen;
+    this.libraryOpen = null;
     const list = paths.filter((path) => path.trim());
     if (!list.length) return false;
     const subtitles = list.filter(isSubtitlePath);
     const media = list.filter((path) => !isSubtitlePath(path));
     if (!media.length) {
       let opened = true;
-      for (const subtitle of subtitles) opened = (await this.addSubtitle(subtitle)) && opened;
+      const session = this.playbackSession;
+      for (const subtitle of subtitles) {
+        if (session !== this.playbackSession) return false;
+        opened = (await this.addSubtitle(subtitle)) && opened;
+      }
       return opened;
     }
-    this.pendingSubtitles = subtitles;
     if (media.length === 1) {
-      return await this.openPath(media[0]);
+      return await this.openPath(media[0], media[0] === library ? "library" : undefined, null, subtitles);
     }
     try {
-      const plan = await api.planPaths(media);
-      return await this.loadQueue(plan);
+      return await this.planReplacement(async () => {
+        const request = ++this.playRequest;
+        const session = this.playbackSession;
+        const plan = await api.planPaths(media);
+        if (request !== this.playRequest || session !== this.playbackSession) return false;
+        return this.loadQueue(plan, false, subtitles);
+      });
     } catch (error) {
       notify(String(error), { tone: "warn" });
       return false;
@@ -880,29 +1153,32 @@ class Player {
   }
 
   /** Whether this open actually succeeded; see `openPath`. */
-  async openLink(text: string): Promise<boolean> {
+  async openLink(text: string, subtitles: string[] = []): Promise<boolean> {
     const work = beginLinkWork();
     try {
-      return await this.openLinkNow(text, work);
+      return await this.planReplacement(() => this.openLinkNow(text, work, ++this.playRequest, subtitles));
     } finally {
       // Once the engine has the file, its answer ends the notice.
       if (this.loadWork !== work) endLinkWork(work);
     }
   }
 
-  private async openLinkNow(text: string, work: number): Promise<boolean> {
+  private async openLinkNow(text: string, work: number, request: number, subtitles: string[]): Promise<boolean> {
+    const session = this.playbackSession;
+    const current = () => request === this.playRequest && session === this.playbackSession;
     if (!isDirectLink(text)) {
-      return await this.openPageLink(text, work);
+      return await this.openPageLink(text, work, current, subtitles);
     }
     try {
       const result = await api.resolveLink(text);
+      if (!current()) return false;
       if (result.kind === "stream") {
         const name = baseName(result.url) || result.url;
         this.queue = [{ path: result.url, name, duration: null }];
         this.failedEntries.clear();
         this.folder = null;
         queueStore.replaceFromPlayback(this.queue, 0);
-        return await this.playIndex(0, work);
+        return await this.playIndex(0, work, false, subtitles);
       }
       if (!result.entries.length) {
         notify("That playlist has no playable entries.", { tone: "warn" });
@@ -916,15 +1192,17 @@ class Player {
       ui.dialog = "playlist";
       return true;
     } catch (error) {
+      if (!current()) return false;
       notify(String(error), { tone: "warn" });
       return false;
     }
   }
 
   /** A page link (YouTube, Twitch, Vimeo, …) goes through the link helper. */
-  private async openPageLink(url: string, work: number): Promise<boolean> {
+  private async openPageLink(url: string, work: number, current: () => boolean, subtitles: string[]): Promise<boolean> {
     try {
       let tools = await api.ytToolsStatus();
+      if (!current()) return false;
       if (!tools.installed) {
         // A second link while the first one waits is refused by Rust.
         this.installWork ??= work;
@@ -933,12 +1211,14 @@ class Player {
         } finally {
           if (this.installWork === work) this.installWork = null;
         }
+        if (!current()) return false;
         setLinkWork(work, "Opening the link…");
       }
       if (!tools.installed) return false;
       const result = await api.ytResolve(url, false);
+      if (!current()) return false;
       if (result.kind === "playlist") {
-        return await this.queueYtPlaylist(result.playlist);
+        return await this.queueYtPlaylist(result.playlist, subtitles);
       }
       const video = result.video;
       // H7: the resolve above is this open's one helper run; `startYt` reuses
@@ -951,7 +1231,7 @@ class Player {
       this.failedEntries.clear();
       this.folder = null;
       queueStore.replaceFromPlayback(this.queue, 0);
-      const opened = await this.playIndex(0, work);
+      const opened = await this.playIndex(0, work, false, subtitles);
       const list = playlistIdOf(url);
       if (opened && list) {
         notify(`Playing “${video.title}”.`, {
@@ -961,12 +1241,13 @@ class Player {
       }
       return opened;
     } catch (error) {
+      if (!current()) return false;
       await this.ytFailure(url, String(error));
       return false;
     }
   }
 
-  private async queueYtPlaylist(preview: YtPlaylistPreview): Promise<boolean> {
+  private async queueYtPlaylist(preview: YtPlaylistPreview, subtitles: string[]): Promise<boolean> {
     this.queue = preview.entries.map((entry) => ({
       path: entry.url,
       name: entry.title,
@@ -982,7 +1263,7 @@ class Player {
         ms: 5000,
       });
     }
-    return await this.playIndex(0);
+    return await this.playIndex(0, null, false, subtitles);
   }
 
   async addYtPlaylist(list: string) {
@@ -1011,6 +1292,8 @@ class Player {
     session: number,
     explicit: number | null,
   ): Promise<boolean> {
+    const load = this.engineLoad;
+    if (!load || load.session !== session) return false;
     try {
       // H7: one helper run per open. `openPageLink` already resolved this
       // page; a resume, a `gooseplayer:` link and a queue entry arrive here
@@ -1020,11 +1303,11 @@ class Player {
       this.ytPrepared = null;
       if (!video) {
         const result = await api.ytResolve(item.path, false);
-        if (session !== this.playbackSession) return false;
+        if (session !== this.playbackSession || this.engineLoad !== load) return false;
         if (result.kind !== "video") throw new Error("That link is a playlist, not a video.");
         video = result.video;
       }
-      if (session !== this.playbackSession) return false;
+      if (session !== this.playbackSession || this.engineLoad !== load) return false;
       this.ytJob = video.job;
       this.ytHeights = video.heights;
       this.ytChannel = video.channel;
@@ -1040,12 +1323,15 @@ class Player {
       const height = this.preferredHeight(video.heights);
       this.ytHeight = height;
       this.loadWork = work;
-      await api.ytPlay(video.job, height, start, session);
-      if (session !== this.playbackSession) return false;
+      const owner = await api.ytPlay(video.job, height, start, session, load.attempt);
+      if (session !== this.playbackSession || this.engineLoad !== load) return false;
+      if (!this.bindLoad(load.attempt, owner)) return false;
+      if (session !== this.playbackSession || this.engineLoad !== load) return false;
       await this.writeProp("pause", false, () => this.readPause()).catch(() => undefined);
       return true;
     } catch (error) {
-      if (session !== this.playbackSession) return false;
+      if (session !== this.playbackSession || this.engineLoad !== load) return false;
+      this.engineLoad = null;
       this.loading = false;
       if (this.loadWork === work) this.endLoadWork();
       await this.ytFailure(item.path, String(error));
@@ -1063,14 +1349,23 @@ class Player {
   }
 
   async setYtHeight(height: number) {
-    if (!this.ytJob) return;
+    if (!this.ytJob || this.planning) return;
     this.ytHeight = height;
     localStorage.setItem("gooseplayer.ytHeight", String(height));
     const start = this.position > 1 ? this.position : null;
+    const session = this.playbackSession;
+    this.planning = null;
+    const load = this.engineLoad = { session, attempt: ++this.nextAttempt };
+    this.changeIntent();
+    this.endedHandled = false;
+    this.ended = false;
     try {
-      await api.ytPlay(this.ytJob, height, start, this.playbackSession);
+      const result = await api.ytPlay(this.ytJob, height, start, session, load.attempt);
+      if (!this.bindLoad(load.attempt, result)) return;
       notify(`Quality: ${height}p`, { ms: 1600 });
     } catch (error) {
+      if (this.engineLoad !== load || session !== this.playbackSession) return;
+      this.engineLoad = null;
       notify(String(error), { tone: "warn" });
     }
   }
@@ -1138,17 +1433,19 @@ class Player {
     this.failedEntries.clear();
     this.folder = null;
     queueStore.replaceFromPlayback(this.queue, index);
+    void this.nameDisks();
     await this.playIndex(index);
   }
 
-  private async openPlaylistFile(path: string): Promise<boolean> {
+  private async openPlaylistFile(path: string, stale: () => boolean, subtitles: string[]): Promise<boolean> {
     const result = await api.resolveLink(path);
+    if (stale()) return false;
     if (result.kind === "stream") {
       this.queue = [{ path: result.url, name: baseName(result.url) || result.url, duration: null }];
       this.failedEntries.clear();
       this.folder = null;
       queueStore.replaceFromPlayback(this.queue, 0);
-      return await this.playIndex(0);
+      return await this.playIndex(0, null, false, subtitles);
     }
     if (!result.entries.length) {
       notify("That playlist has no playable entries.", { tone: "warn" });
@@ -1172,7 +1469,7 @@ class Player {
     });
   }
 
-  private async loadQueue(plan: OpenPlan): Promise<boolean> {
+  private async loadQueue(plan: OpenPlan, checked: boolean, subtitles: string[]): Promise<boolean> {
     if (!plan.queue.length) {
       notify("No playable file was found.", { tone: "warn" });
       return false;
@@ -1180,31 +1477,54 @@ class Player {
     this.queue = plan.queue;
     this.failedEntries.clear();
     this.folder = plan.folder;
-    queueStore.replaceFromPlayback(this.queue, plan.index);
-    return await this.playIndex(plan.index);
+    const bound = plan.queue[plan.index]?.kind?.startsWith("disk:") === true;
+    queueStore.replaceFromPlayback(this.queue, plan.index, !bound);
+    if (bound) queueStore.deferPlaybackSave();
+    void this.nameDisks();
+    return await this.playIndex(plan.index, null, checked, subtitles);
   }
 
   /** `opened` is the notice of a link that is being opened already; a link
    * from the queue gets its own here. */
-  private async playIndex(index: number, opened: number | null = null): Promise<boolean> {
+  private async playIndex(index: number, opened: number | null = null, checked = false, subtitles: string[] = []): Promise<boolean> {
     const item = this.queue[index];
     if (!item) return false;
+    return this.planReplacement(() => this.planIndex(item, index, opened, checked, subtitles));
+  }
+
+  private async planIndex(item: QueueItem, index: number, opened: number | null, checked: boolean, subtitles: string[]) {
+    const request = ++this.playRequest;
+    if (!checked && (item.kind === "library" || item.kind?.startsWith("disk:"))) {
+      const session = this.playbackSession;
+      const here = await this.fileHere(item.path, item.kind);
+      // A newer start, the start screen or a queue edit wins over this one.
+      if (request !== this.playRequest || session !== this.playbackSession) return false;
+      if (!here) {
+        queueStore.setCurrentIndex(this.queueIndex);
+        return false;
+      }
+      if (this.queue[index]?.path !== item.path) return false;
+    }
     // The engine drops what it was loading for this one.
     this.endLoadWork();
     const work = opened ?? (isStreamUrl(item.path) ? beginLinkWork() : null);
     try {
-      return await this.playItem(item, index, work);
+      return await this.playItem(item, index, work, subtitles);
     } finally {
       if (work !== null && work !== opened && this.loadWork !== work) endLinkWork(work);
     }
   }
 
-  private async playItem(item: QueueItem, index: number, work: number | null): Promise<boolean> {
+  private async playItem(item: QueueItem, index: number, work: number | null, subtitles: string[]): Promise<boolean> {
     // Switching playback starts a new session before any await: the old
     // resume notice and its saved action can no longer touch this file.
+    const revision = queueStore.queueRevision;
     const session = ++this.playbackSession;
+    this.planning = null;
+    const load = this.engineLoad = { session, attempt: ++this.nextAttempt, subtitles };
+    this.ytJob = null;
     this.filterRestoreToken += 1;
-    this.playbackIntent += 1;
+    this.changeIntent();
     this.completionRestart = null;
     dismissResumedToasts();
     const explicit =
@@ -1259,9 +1579,21 @@ class Player {
     if (item.kind === "yt") {
       return await this.startYt(item, resume, work, session, explicit);
     }
+    const expectedVolume = item.kind?.startsWith("disk:") && !isStreamUrl(item.path)
+      ? item.kind.slice(5) : undefined;
     try {
       this.loadWork = work;
-      await loadMedia(item.path, null, session);
+      const result = await loadMedia(item.path, null, session, expectedVolume, load.attempt);
+      if (session !== this.playbackSession) return false;
+      if (result === "volume_refused" || result === "volume_refused_stop_failed") {
+        this.legacyOpen = null;
+        this.showStartScreen(queueStore.queueRevision !== revision);
+        const warning = result === "volume_refused_stop_failed" ? " Could not stop playback." : "";
+        notify(`Connect the original disk and try again.${warning}`, { tone: "warn" });
+        return false;
+      }
+      queueStore.finishPlaybackSave();
+      if (!this.bindLoad(load.attempt, result)) return false;
       if (session !== this.playbackSession) return false;
       // mpv can keep an old absolute crop across a load when the new frame is
       // big enough; clear it before the first frame is seen.
@@ -1274,6 +1606,9 @@ class Player {
       return true;
     } catch (error) {
       if (session !== this.playbackSession) return false;
+      this.engineLoad = null;
+      // Ordinary load failures retain the planned queue as before.
+      queueStore.finishPlaybackSave();
       this.loading = false;
       this.endLoadWork();
       notify(String(error), { tone: "warn" });
@@ -1447,7 +1782,7 @@ class Player {
 
   private async cyclePause() {
     this.filterRestoreToken += 1;
-    this.playbackIntent += 1;
+    this.changeIntent();
     try {
       await mpv("cycle", ["pause"]);
     } catch (error) {
@@ -1460,7 +1795,7 @@ class Player {
 
   async togglePlay() {
     this.filterRestoreToken += 1;
-    this.playbackIntent += 1;
+    this.changeIntent();
     if (!this.hasFile) return;
     const session = this.playbackSession;
     const source = this.path;
@@ -1488,7 +1823,7 @@ class Player {
 
   async replay() {
     this.filterRestoreToken += 1;
-    this.playbackIntent += 1;
+    this.changeIntent(true);
     if (!this.hasFile) return;
     const session = this.playbackSession;
     const source = this.path;
@@ -1498,6 +1833,7 @@ class Player {
     this.countdownDismissed = false;
     // Explicit Replay starts a fresh session for this source at zero; only
     // the current playback session can release its completed suppression.
+    if (this.engineLoad) this.engineLoad.needsRestart = true;
     await api.saveResume(source, 0, duration, session).catch(() => undefined);
     if (!this.sessionCurrent(session, source)) return;
     this.clearCompletionRestart(session, source);
@@ -1512,7 +1848,7 @@ class Player {
 
   async seekTo(seconds: number) {
     this.filterRestoreToken += 1;
-    this.playbackIntent += 1;
+    this.changeIntent(true);
     const target = clamp(seconds, 0, this.duration || seconds);
     // C5.3: a seek the owner makes by hand into a skippable chapter must not
     // be undone by the automatic skip.
@@ -1523,8 +1859,13 @@ class Player {
     this.updateChapterSkip(target);
     this.ended = false;
     this.endedHandled = false;
+    const load = this.engineLoad;
+    const generation = load?.generation;
     try {
       await mpv("seek", [target, "absolute+exact"]);
+      if (!load || load !== this.engineLoad || generation !== load.generation) return;
+      load.checks = 8;
+      void this.rearm();
     } catch {
       /* seeking before a file is loaded fails quietly */
     }
@@ -1571,13 +1912,18 @@ class Player {
 
   private async seekToInternal(target: number) {
     this.filterRestoreToken += 1;
-    this.playbackIntent += 1;
+    this.changeIntent(true);
     const seconds = clamp(target, 0, this.duration || target);
     this.position = seconds;
     this.ended = false;
     this.endedHandled = false;
+    const load = this.engineLoad;
+    const generation = load?.generation;
     try {
       await mpv("seek", [seconds, "absolute+exact"]);
+      if (!load || load !== this.engineLoad || generation !== load.generation) return;
+      load.checks = 8;
+      void this.rearm();
     } catch {
       /* nothing loaded */
     }
@@ -1656,11 +2002,16 @@ class Player {
   async seekBy(delta: number) {
     if (this.live) return;
     this.filterRestoreToken += 1;
-    this.playbackIntent += 1;
+    this.changeIntent(true);
     this.ended = false;
     this.endedHandled = false;
+    const load = this.engineLoad;
+    const generation = load?.generation;
     try {
       await mpv("seek", [delta, "relative+exact"]);
+      if (!load || load !== this.engineLoad || generation !== load.generation) return;
+      load.checks = 8;
+      void this.rearm();
       if (delta > 0) notify(`+${Math.round(delta)} s`, { ms: 900 });
       else notify(`${Math.round(delta)} s`, { ms: 900 });
     } catch {
@@ -1674,7 +2025,7 @@ class Player {
   }
 
   async frameStep(direction: 1 | -1) {
-    this.playbackIntent += 1;
+    this.changeIntent();
     if (!this.paused) await this.writeProp("pause", true, () => this.readPause());
     try {
       await mpv(direction > 0 ? "frame-step" : "frame-back-step");
@@ -1742,12 +2093,12 @@ class Player {
   }
 
   async nextChapter() {
-    this.playbackIntent += 1;
+    this.changeIntent();
     await mpv("add", ["chapter", 1]).catch(() => undefined);
   }
 
   async prevChapter() {
-    this.playbackIntent += 1;
+    this.changeIntent();
     await mpv("add", ["chapter", -1]).catch(() => undefined);
   }
 
@@ -1784,6 +2135,54 @@ class Player {
     await this.playIndex(index);
   }
 
+  /** Add a Library file, unless another disk has taken its folder's place. */
+  async enqueueLibraryItem(item: QueueItem, playNext: boolean): Promise<boolean> {
+    return await this.enqueueChecked(item, playNext, "library");
+  }
+
+  /** Add a listed file, unless `from` says that another disk is there now. */
+  async enqueueChecked(item: QueueItem, playNext: boolean, from = "library"): Promise<boolean> {
+    return (await this.fileHere(item.path, from)) && this.enqueueItem(item, playNext);
+  }
+
+  /** Whether an entry of this disk can be read at its path now. */
+  async onSameDisk(path: string, volume?: string): Promise<boolean> {
+    return !volume || (await this.diskOf(path)) === volume;
+  }
+
+  private async diskOf(path: string): Promise<string | null> {
+    if (isStreamUrl(path)) return null;
+    return (await api.sourceDisks([path]).catch(() => null))?.[0] ?? null;
+  }
+
+  /** Remember in the queue which disk its files are on, so that a file of
+   * another disk under the same path is not played in their place later. */
+  private async nameDisks() {
+    const open = (kind?: string) => !kind || kind === "file";
+    const queue = this.queue;
+    const paths = queue
+      .filter((item) => open(item.kind) && !isStreamUrl(item.path))
+      .map((item) => item.path);
+    if (!paths.length) return;
+    const disks = await api.sourceDisks(paths).catch(() => null);
+    if (queue !== this.queue) return;
+    const named = new Map(paths.map((path, index) => [path, disks?.[index]]));
+    if (![...named.values()].some(Boolean)) return;
+    this.setKinds((path, kind) => {
+      const disk = open(kind) ? named.get(path) : null;
+      return disk ? `disk:${disk}` : kind;
+    });
+  }
+
+  private setKinds(kindOf: (path: string, kind?: string) => string | undefined, persist = true) {
+    this.queue = this.queue.map((item) => ({
+      ...item,
+      kind: kindOf(item.path, item.kind) as QueueItem["kind"],
+    }));
+    if (persist) this.syncStoreFromPlayer();
+    queueStore.setKinds(kindOf, persist);
+  }
+
   /**
    * Add one video to the play queue, YouTube-style: queued once, at the end
    * or right after the current video. On an empty queue it starts playing,
@@ -1798,6 +2197,7 @@ class Player {
     }
     this.syncStoreFromPlayer();
     void queueStore.set(result.items.map((entry) => this.queueAddOf(entry)));
+    void this.nameDisks();
     if (wasEmpty) {
       void this.playIndex(result.index);
       return true;
@@ -1843,6 +2243,13 @@ class Player {
     if (index < 0 || index >= this.queue.length) return;
     this.syncStoreFromPlayer();
     void queueStore.removeAt(index);
+  }
+
+  shuffleUpcoming() {
+    if (this.queueIndex < 0 || this.queue.length - this.queueIndex < 3) return;
+    this.syncStoreFromPlayer();
+    queueStore.setCurrentIndex(this.queueIndex);
+    void queueStore.shuffleUpcoming();
   }
 
   moveQueueIndex(from: number, to: number) {
@@ -2131,7 +2538,9 @@ class Player {
   }
 
   async addSubtitle(path: string): Promise<boolean> {
+    const session = this.playbackSession;
     await api.flushResume().catch(() => undefined);
+    if (session !== this.playbackSession) return false;
     const before = this.tracks.filter((track) => track.type === "sub").length;
     try {
       await mpv("sub-add", [path, "select"]);
@@ -2140,7 +2549,9 @@ class Player {
       return false;
     }
     await new Promise((resolve) => setTimeout(resolve, 150));
+    if (session !== this.playbackSession) return false;
     await this.refreshTracks();
+    if (session !== this.playbackSession) return false;
     const after = this.tracks.filter((track) => track.type === "sub").length;
     if (after <= before) {
       notify("That file is not a subtitle.", { tone: "warn", ms: 3000 });
@@ -2472,6 +2883,12 @@ class Player {
             // from, not a current selection (the store's load defaults its
             // currentIndex to the first entry).
             this.queueIndex = -1;
+            // Without a disk they were saved by an older version. The disk at
+            // the path now may be another one: only a tracked folder can tell.
+            this.setKinds(
+              (path, kind) => ((!kind || kind === "file") && !isStreamUrl(path) ? "library" : kind),
+              false,
+            );
           }
           if (this.queueSnapshotPending) {
             this.queueSnapshotPending = false;
@@ -2548,6 +2965,7 @@ class Player {
       kind: this.storeEntryKind(entry),
     }));
     this.queueIndex = index;
+    if (this.queueHydrated) void this.nameDisks();
     // A queue edit (or its rollback) changes which entry follows the current
     // one, so an already visible countdown must update immediately.
     this.updateCountdown();
@@ -2654,35 +3072,37 @@ class Player {
   }
 
   async closeYoutube() {
+    // Closing the view over a page goes Home. A local file stays paused.
+    if (this.currentTrack?.kind === "yt") return this.goHome();
+    await this.closeYoutubeView();
+  }
+
+  private async closeYoutubeView() {
     await api.youtubeClose().catch(() => undefined);
     this.youtubeOpen = false;
     this.youtubePlaying = false;
-    // Round 7: closing the view over a page link would show an empty player,
-    // so that lands on the start screen; a local file returns to its pause.
-    if (this.currentTrack?.kind === "yt") {
-      await api.closeFile().catch(() => undefined);
-      this.showStartScreen();
-    }
   }
 
   /** Round 7: Home from any state, the YouTube view included. */
   async goHome() {
-    // Invalidate the session before the first await so a saved resume action
-    // cannot seek or clear the file while closing it.
-    this.playbackSession += 1;
-    this.filterRestoreToken += 1;
-    this.playbackIntent += 1;
-    this.completionRestart = null;
-    dismissResumedToasts();
-    this.pendingResume = null;
-    this.requestedSeek = null;
-    this.explicitSeek = null;
-    if (this.youtubeOpen) await this.closeYoutube();
-    await api.closeFile().catch(() => undefined);
+    // Invalidate the old session and clear its queue once, before any await.
+    // A newer open may already be resolving when the engine finishes closing.
     this.ytJob = null;
     this.ytHeights = [];
     this.ytChannel = "";
     this.showStartScreen();
+    const session = this.playbackSession;
+    if (this.youtubeOpen) await this.closeYoutubeView();
+    if (session !== this.playbackSession) return;
+    // The regular saves are 5 s apart; a seek just before Home counts too.
+    await api.flushResume().catch(() => undefined);
+    if (session !== this.playbackSession) return;
+    await api.closeFile().catch(() => {
+      if (session === this.playbackSession) {
+        notify("Could not confirm playback stopped. Audio may still be playing.", { tone: "warn" });
+      }
+    });
+    if (session !== this.playbackSession) return;
     void this.refreshHistory();
   }
 
@@ -2691,24 +3111,30 @@ class Player {
     this.youtubeFailed = false;
   }
 
+  notifyShutdown() {
+    notify("Shutting down in 30 seconds", {
+      tone: "warn",
+      detail: "Cancel keeps the player open.",
+      action: { label: "Cancel shutdown", run: () => void api.cancelShutdown() },
+      ms: 30000,
+    });
+  }
+
   async runAfterPlayback(action: AfterPlaybackAction) {
     if (action === "pause") {
       await this.writeProp("pause", true, () => this.readPause()).catch(() => undefined);
       return;
     }
-    if (action === "close") {
-      await api.quit().catch(() => undefined);
-      return;
-    }
-    if (action === "shutdown") {
+    const load = this.engineLoad;
+    if (!load?.owner || !this.endedHandled || !this.ended || this.settings.afterPlayback !== action) return;
+    if (action === "close" || action === "shutdown") {
       try {
-        await api.shutdownPc(30);
-        notify("Shutting down in 30 seconds", {
-          tone: "warn",
-          detail: "Cancel keeps the player open.",
-          action: { label: "Cancel shutdown", run: () => void api.cancelShutdown() },
-          ms: 30000,
-        });
+        const intent = this.playbackIntent;
+        if (await this.intentAck !== true || this.playbackIntent !== intent || this.planning ||
+            this.engineLoad !== load || this.settings.afterPlayback !== action) return;
+        const accepted = await api.completionAction(load.owner, intent, load.generation ?? 0, action);
+        if (accepted !== true || action !== "shutdown") return;
+        this.notifyShutdown();
       } catch (error) {
         notify(String(error), { tone: "warn" });
       }
@@ -2718,6 +3144,7 @@ class Player {
   // ---------- settings ----------
 
   patchSettings(patch: Partial<Settings>) {
+    if (patch.afterPlayback !== undefined && patch.afterPlayback !== this.settings.afterPlayback) this.changeIntent();
     Object.assign(this.settings, patch);
     this.persist();
   }

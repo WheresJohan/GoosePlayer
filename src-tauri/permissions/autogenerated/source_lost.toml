@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-source-lost"
+description = "Enables the source_lost command without any pre-configured scope."
+commands.allow = ["source_lost"]
+
+[[permission]]
+identifier = "deny-source-lost"
+description = "Denies the source_lost command without any pre-configured scope."
+commands.deny = ["source_lost"]

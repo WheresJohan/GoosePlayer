@@ -69,7 +69,7 @@
 {#if searched}
   <p class="hint" role="status">{message}</p>
   {#if message.includes("API key") || message.includes("refused")}
-    <button class="btn small ghost" onclick={() => openPopover("settings")}>Open Settings</button>
+    <button class="btn small ghost" onclick={() => openPopover("settings", "online")}>Open Settings</button>
   {/if}
 {/if}
 {#if rows.length}

@@ -20,7 +20,8 @@ export interface OsStatus {
 export interface BrowseEntry {
   name: string;
   path: string;
-  kind: "folder" | "media" | "playlist";
+  /** "drive" is a row the page makes from the places. */
+  kind: "folder" | "media" | "playlist" | "drive";
   size: number;
   modified: number;
 }
@@ -165,6 +166,26 @@ export const api = {  bootstrap: () => invoke<Bootstrap>("bootstrap"),
   librarySources: () => invoke<string[]>("library_sources"),
   libraryOpenScanDue: () => invoke<boolean>("library_open_scan_due"),
   libraryAddSource: () => invoke<string[]>("library_add_source"),
+  /** Tracks the folder that is open in the folder browser. */
+  libraryTrackFolder: (path: string) => invoke<string[]>("library_track_folder", { path }),
+  /** The tracked folders that cannot be read now, such as an unplugged drive,
+   * or that are on another disk. With a path, only the folders that hold it. */
+  libraryOfflineSources: (path?: string) =>
+    path === undefined
+      ? invoke<string[]>("library_offline_sources")
+      : invoke<string[]>("library_offline_sources", { path }),
+  /** The disk each path leads to now; null for links, shares and unknown drives. */
+  sourceDisks: (paths: string[]) => invoke<(string | null)[]>("source_disks", { paths }),
+  /** Whether the disk of the playing file was removed since it was opened. */
+  sourceLost: (path: string) => invoke<boolean>("source_lost", { path }),
+  /** The position saved before disks were recorded, if the loaded file can be
+   * that video. `asked` means the start came from such an old entry. */
+  legacyResume: (path: string, duration: number, asked: boolean) =>
+    invoke<{ position: number | null; different: boolean } | null>("legacy_resume", {
+      path,
+      duration,
+      asked,
+    }),
   libraryRemoveSource: (path: string) => invoke<string[]>("library_remove_source", { path }),
   libraryScan: () => invoke<ScanSummary>("library_scan"),
   libraryList: (query: string, sort: string, limit: number, offset: number) =>
@@ -264,9 +285,13 @@ export const api = {  bootstrap: () => invoke<Bootstrap>("bootstrap"),
   quit: () => invoke<void>("quit_app"),
   revealPath: (path: string) => invoke<void>("reveal_path", { path }),
   waitMpv: () => invoke<void>("wait_mpv"),
-  openInNewWindow: (path: string) => invoke<void>("open_in_new_window", { path }),
+  openInNewWindow: (path: string, disk?: string | null) =>
+    invoke<void>("open_in_new_window", disk ? { path, disk } : { path }),
   openExternal: (url: string) => invoke<void>("open_external", { url }),
-  shutdownPc: (seconds: number) => invoke<void>("shutdown_pc", { seconds }),
+  completionAction: (owner: import("./engine").PlaybackOwner, intent: number, generation: number, action: "close" | "shutdown") =>
+    invoke<boolean>("completion_action", { owner, intent, generation, action }),
+  playbackIntent: (attempt: number, intent: number, generation: number) =>
+    invoke<boolean>("playback_intent", { attempt, intent, generation }).catch(() => false),
   cancelShutdown: () => invoke<void>("cancel_shutdown"),
   thumbAt: (path: string, seconds: number) => invoke<string>("thumb_at", { path, seconds }),
   thumbCacheInfo: () => invoke<[string, number]>("thumb_cache_info"),
@@ -289,10 +314,12 @@ export const api = {  bootstrap: () => invoke<Bootstrap>("bootstrap"),
   ytUpdate: () => invoke<YtUpdateInfo>("yt_update"),
   ytResolve: (url: string, playlist: boolean) =>
     invoke<YtResolution>("yt_resolve", { url, playlist }),
-  ytPlay: (job: string, height: number | null, start: number | null, session?: number) =>
-    invoke<void>(
+  playbackState: (owner: import("./engine").PlaybackOwner, intent: number, generation: number) =>
+    invoke<boolean | null>("playback_state", { owner, intent, generation }).catch(() => null),
+  ytPlay: (job: string, height: number | null, start: number | null, session: number, attempt: number) =>
+    invoke<import("./engine").LoadResult>(
       "yt_play",
-      session == null ? { job, height, start } : { job, height, start, session },
+      { job, height, start, session, attempt },
     ),
   setLinkType: (enabled: boolean) => invoke<boolean>("set_link_type", { enabled }),
   linkTypeStatus: () => invoke<boolean>("link_type_status"),

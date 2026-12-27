@@ -12,6 +12,7 @@
   import type { Settings } from "../lib/types";
   import Icon from "./Icon.svelte";
   import RangeRow from "./RangeRow.svelte";
+  import DockThemeRow from "./DockThemeRow.svelte";
   import Switch from "./Switch.svelte";
   import OpenSubtitlesSettings from "./OpenSubtitlesSettings.svelte";
   // The About section shows these files as they are in the repo root, so the
@@ -212,18 +213,52 @@
   function inputValue(event: Event): string {
     return (event.currentTarget as HTMLInputElement).value;
   }
+
+  const TABS = [
+    { id: "playback", label: "Playback" },
+    { id: "picture", label: "Picture" },
+    { id: "subtitles", label: "Audio & subtitles" },
+    { id: "interface", label: "Interface" },
+    { id: "online", label: "Online" },
+    { id: "about", label: "About" },
+  ];
+  let activeTab = $state((TABS.find((tab) => tab.id === ui.settingsSection) ?? TABS[0]).id);
+
+  function onTabKey(event: KeyboardEvent, index: number) {
+    if (event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
+    const last = TABS.length - 1;
+    const target = {
+      ArrowLeft: index === 0 ? last : index - 1,
+      ArrowRight: index === last ? 0 : index + 1,
+      Home: 0,
+      End: last,
+    }[event.key];
+    if (target === undefined) return;
+    event.preventDefault();
+    // The arrows also seek the film; on a tab they only move between tabs.
+    event.stopPropagation();
+    activeTab = TABS[target].id;
+    document.getElementById(`settings-tab-${activeTab}`)?.focus();
+  }
 </script>
 
-<section class="section">
-  <h3>Recent videos</h3>
-  <div class="button-row">
-    <button class="btn small danger" onclick={() => void clearRecentVideos()} disabled={clearBusy}>
-      Clear recent videos
-    </button>
-  </div>
-  <p class="footnote">Empties the list on the home page and the watch progress those tiles carry. A film played to the end is not on that list and stays in the history panel; the play queue, downloaded subtitles and library stay as they are.</p>
-</section>
+<div class="tabs" role="tablist" aria-label="Settings categories">
+  {#each TABS as tab, index (tab.id)}
+    <button
+      class="tab"
+      role="tab"
+      id={`settings-tab-${tab.id}`}
+      aria-controls={`settings-panel-${tab.id}`}
+      aria-selected={activeTab === tab.id}
+      tabindex={activeTab === tab.id ? 0 : -1}
+      onclick={() => (activeTab = tab.id)}
+      onkeydown={(event) => onTabKey(event, index)}
+    >{tab.label}</button>
+  {/each}
+</div>
 
+<!-- Every panel stays mounted, so a key typed but not yet saved survives a change of tab. -->
+<div class="popover-body tab-panel" class:active={activeTab === "playback"} role="tabpanel" id="settings-panel-playback" aria-labelledby="settings-tab-playback" tabindex="-1">
 <section class="section">
   <h3>Files</h3>
   <div class="button-row">
@@ -318,6 +353,18 @@
 </section>
 
 <section class="section">
+  <h3>Recent videos</h3>
+  <div class="button-row">
+    <button class="btn small danger" onclick={() => void clearRecentVideos()} disabled={clearBusy}>
+      Clear recent videos
+    </button>
+  </div>
+  <p class="footnote">Empties the list on the home page and the watch progress those tiles carry. A film played to the end is not on that list and stays in the history panel; the play queue, downloaded subtitles and library stay as they are.</p>
+</section>
+</div>
+
+<div class="popover-body tab-panel" class:active={activeTab === "picture"} role="tabpanel" id="settings-panel-picture" aria-labelledby="settings-tab-picture" tabindex="-1">
+<section class="section">
   <h3>Picture</h3>
   <RangeRow label="Brightness" value={picture.brightness} min={-100} max={100} onchange={(value) => void player.setPicture({ brightness: value })} />
   <RangeRow label="Contrast" value={picture.contrast} min={-100} max={100} onchange={(value) => void player.setPicture({ contrast: value })} />
@@ -385,6 +432,43 @@
   </div>
 </section>
 
+<section class="section">
+  <h3>Screenshots</h3>
+  <div class="row wide">
+    <span class="row-label">Folder</span>
+    <div class="row-control">
+      <input class="input" type="text" readonly value={screenshotFolder} />
+      <button class="btn small" onclick={() => void player.chooseScreenshotFolder()}>Choose</button>
+      <button class="btn small" onclick={() => void player.revealFolder(screenshotFolder)} aria-label="Open the screenshot folder">Open</button>
+    </div>
+  </div>
+  <div class="row">
+    <span class="row-label">Include subtitles in the picture</span>
+    <Switch checked={settings.screenshotIncludeSubs} label="Include subtitles" onchange={(value) => player.setScreenshotIncludeSubs(value)} />
+  </div>
+  <div class="button-row">
+    <button class="btn small" onclick={() => void player.takeScreenshot("file")}>
+      <Icon name="camera" size={15} /> Save
+    </button>
+    <button class="btn small" onclick={() => void player.takeScreenshot("clipboard")}>
+      <Icon name="copy" size={15} /> Copy
+    </button>
+  </div>
+  <p class="footnote">Ctrl+S saves to the folder; Ctrl+Shift+S copies to the clipboard.</p>
+</section>
+
+<section class="section">
+  <h3>Media info</h3>
+  <div class="button-row">
+    <button class="btn small" onclick={() => player.toggleStats()}>
+      <Icon name="info" size={15} /> {ui.showStats ? "Hide live stats" : "Show live stats"}
+    </button>
+  </div>
+  <p class="footnote">Codec, resolution, bitrate, HDR, hardware decoding and dropped frames, live.</p>
+</section>
+</div>
+
+<div class="popover-body tab-panel" class:active={activeTab === "subtitles"} role="tabpanel" id="settings-panel-subtitles" aria-labelledby="settings-tab-subtitles" tabindex="-1">
 <section class="section">
   <h3>Audio</h3>
   <div class="row">
@@ -585,6 +669,83 @@
     </div>
   {/if}
 </section>
+</div>
+
+<div class="popover-body tab-panel" class:active={activeTab === "interface"} role="tabpanel" id="settings-panel-interface" aria-labelledby="settings-tab-interface" tabindex="-1">
+<section class="section">
+  <h3>Appearance</h3>
+  <div class="row">
+    <span class="row-label">Theme</span>
+    <div class="row-control">
+      <div class="segmented">
+        <button class:on={settings.theme === "system"} onclick={() => void player.setTheme("system")}>System</button>
+        <button class:on={settings.theme === "dark"} onclick={() => void player.setTheme("dark")}>Dark</button>
+        <button class:on={settings.theme === "light"} onclick={() => void player.setTheme("light")}>Light</button>
+      </div>
+    </div>
+  </div>
+  <div class="row">
+    <span class="row-label">Accent</span>
+    <div class="swatches">
+      {#each ACCENTS as accent}
+        {@const color = ui.theme === "dark" ? accent.dark : accent.light}
+        <button
+          class="swatch"
+          class:on={[accent.dark, accent.light].includes(settings.accent.toLowerCase())}
+          style:background={color}
+          title={accent.name}
+          aria-label={`${accent.name} accent`}
+          onclick={() => void player.setAccent(color)}
+        ></button>
+      {/each}
+    </div>
+  </div>
+  <div class="row">
+    <span class="row-label">Thin progress line when controls hide</span>
+    <Switch checked={settings.progressLine} label="Progress line" onchange={(value) => player.setProgressLine(value)} />
+  </div>
+</section>
+
+<section class="section">
+  <h3>Layout</h3>
+  <DockThemeRow />
+  <div class="row">
+    <span class="row-label">Dock position</span>
+    <div class="row-control">
+      <div class="segmented">
+        <button class:on={settings.dockPosition === "bottom"} onclick={() => player.patchSettings({ dockPosition: "bottom" })}>Bottom</button>
+        <button class:on={settings.dockPosition === "top"} onclick={() => player.patchSettings({ dockPosition: "top" })}>Top</button>
+      </div>
+    </div>
+  </div>
+  <RangeRow
+    label="Dock opacity"
+    value={settings.dockOpacity}
+    min={0.35}
+    max={1}
+    step={0.05}
+    display={`${Math.round(settings.dockOpacity * 100)}%`}
+    onchange={(value) => player.patchSettings({ dockOpacity: value })}
+  />
+  <RangeRow
+    label="Dock size"
+    value={settings.dockSize}
+    min={0.8}
+    max={1.4}
+    step={0.05}
+    display={`${Math.round(settings.dockSize * 100)}%`}
+    onchange={(value) => player.patchSettings({ dockSize: value })}
+  />
+  <RangeRow
+    label="Timeline thumbnail width"
+    value={settings.thumbnailSize}
+    min={64}
+    max={320}
+    step={8}
+    display={`${Math.round(settings.thumbnailSize)} px`}
+    onchange={(value) => player.patchSettings({ thumbnailSize: value })}
+  />
+</section>
 
 <section class="section">
   <h3>Window</h3>
@@ -635,6 +796,19 @@
 </section>
 
 <section class="section">
+  <h3>Keyboard</h3>
+  <div class="button-row">
+    <button class="btn small" onclick={() => openDialog("shortcuts")}>
+      <Icon name="keyboard" size={15} /> All shortcuts
+    </button>
+    <button class="btn small ghost" onclick={() => void player.resetShortcuts()}>Reset to defaults</button>
+  </div>
+  <p class="footnote">Open the cheat sheet to change any key; conflicts are refused with a warning.</p>
+</section>
+</div>
+
+<div class="popover-body tab-panel" class:active={activeTab === "online"} role="tabpanel" id="settings-panel-online" aria-labelledby="settings-tab-online" tabindex="-1">
+<section class="section">
   <h3>Links and YouTube</h3>
   <div class="row">
     <span class="row-label">Let my browser open links in GoosePlayer</span>
@@ -667,126 +841,6 @@
   <OpenSubtitlesSettings />
 </section>
 
-<section class="section">
-  <h3>Appearance</h3>
-  <div class="row">
-    <span class="row-label">Theme</span>
-    <div class="row-control">
-      <div class="segmented">
-        <button class:on={settings.theme === "system"} onclick={() => void player.setTheme("system")}>System</button>
-        <button class:on={settings.theme === "dark"} onclick={() => void player.setTheme("dark")}>Dark</button>
-        <button class:on={settings.theme === "light"} onclick={() => void player.setTheme("light")}>Light</button>
-      </div>
-    </div>
-  </div>
-  <div class="row">
-    <span class="row-label">Accent</span>
-    <div class="swatches">
-      {#each ACCENTS as accent}
-        {@const color = ui.theme === "dark" ? accent.dark : accent.light}
-        <button
-          class="swatch"
-          class:on={[accent.dark, accent.light].includes(settings.accent.toLowerCase())}
-          style:background={color}
-          title={accent.name}
-          aria-label={`${accent.name} accent`}
-          onclick={() => void player.setAccent(color)}
-        ></button>
-      {/each}
-    </div>
-  </div>
-  <div class="row">
-    <span class="row-label">Thin progress line when controls hide</span>
-    <Switch checked={settings.progressLine} label="Progress line" onchange={(value) => player.setProgressLine(value)} />
-  </div>
-</section>
-
-<section class="section">
-  <h3>Layout</h3>
-  <div class="row">
-    <span class="row-label">Dock position</span>
-    <div class="row-control">
-      <div class="segmented">
-        <button class:on={settings.dockPosition === "bottom"} onclick={() => player.patchSettings({ dockPosition: "bottom" })}>Bottom</button>
-        <button class:on={settings.dockPosition === "top"} onclick={() => player.patchSettings({ dockPosition: "top" })}>Top</button>
-      </div>
-    </div>
-  </div>
-  <RangeRow
-    label="Dock opacity"
-    value={settings.dockOpacity}
-    min={0.35}
-    max={1}
-    step={0.05}
-    display={`${Math.round(settings.dockOpacity * 100)}%`}
-    onchange={(value) => player.patchSettings({ dockOpacity: value })}
-  />
-  <RangeRow
-    label="Dock size"
-    value={settings.dockSize}
-    min={0.8}
-    max={1.4}
-    step={0.05}
-    display={`${Math.round(settings.dockSize * 100)}%`}
-    onchange={(value) => player.patchSettings({ dockSize: value })}
-  />
-  <RangeRow
-    label="Timeline thumbnail width"
-    value={settings.thumbnailSize}
-    min={64}
-    max={320}
-    step={8}
-    display={`${Math.round(settings.thumbnailSize)} px`}
-    onchange={(value) => player.patchSettings({ thumbnailSize: value })}
-  />
-</section>
-
-<section class="section">
-  <h3>Screenshots</h3>
-  <div class="row wide">
-    <span class="row-label">Folder</span>
-    <div class="row-control">
-      <input class="input" type="text" readonly value={screenshotFolder} />
-      <button class="btn small" onclick={() => void player.chooseScreenshotFolder()}>Choose</button>
-      <button class="btn small" onclick={() => void player.revealFolder(screenshotFolder)} aria-label="Open the screenshot folder">Open</button>
-    </div>
-  </div>
-  <div class="row">
-    <span class="row-label">Include subtitles in the picture</span>
-    <Switch checked={settings.screenshotIncludeSubs} label="Include subtitles" onchange={(value) => player.setScreenshotIncludeSubs(value)} />
-  </div>
-  <div class="button-row">
-    <button class="btn small" onclick={() => void player.takeScreenshot("file")}>
-      <Icon name="camera" size={15} /> Save
-    </button>
-    <button class="btn small" onclick={() => void player.takeScreenshot("clipboard")}>
-      <Icon name="copy" size={15} /> Copy
-    </button>
-  </div>
-  <p class="footnote">Ctrl+S saves to the folder; Ctrl+Shift+S copies to the clipboard.</p>
-</section>
-
-<section class="section">
-  <h3>Keyboard</h3>
-  <div class="button-row">
-    <button class="btn small" onclick={() => openDialog("shortcuts")}>
-      <Icon name="keyboard" size={15} /> All shortcuts
-    </button>
-    <button class="btn small ghost" onclick={() => void player.resetShortcuts()}>Reset to defaults</button>
-  </div>
-  <p class="footnote">Open the cheat sheet to change any key; conflicts are refused with a warning.</p>
-</section>
-
-<section class="section">
-  <h3>Media info</h3>
-  <div class="button-row">
-    <button class="btn small" onclick={() => player.toggleStats()}>
-      <Icon name="info" size={15} /> {ui.showStats ? "Hide live stats" : "Show live stats"}
-    </button>
-  </div>
-  <p class="footnote">Codec, resolution, bitrate, HDR, hardware decoding and dropped frames, live.</p>
-</section>
-
 <section class="section" id="settings-tmdb">
   <h3>TMDB</h3>
   <p class="hint">
@@ -811,7 +865,9 @@
     <p class="hint">{tmdbNote}</p>
   </div>
 </section>
+</div>
 
+<div class="popover-body tab-panel" class:active={activeTab === "about"} role="tabpanel" id="settings-panel-about" aria-labelledby="settings-tab-about" tabindex="-1">
 <section class="section" id="settings-about">
   <h3>About</h3>
   <div class="about-brand">
@@ -869,8 +925,57 @@
     <pre class="legal-text">{thirdPartyText.trim()}</pre>
   </details>
 </section>
+</div>
 
 <style>
+  /* The tabs stay in view and only the open panel scrolls. The fixed height
+     keeps the tabs in place when a short panel follows a long one. */
+  :global(.popover.settings) {
+    height: calc(100vh - 150px);
+  }
+  :global(.popover.settings > .popover-body) {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    overflow: hidden;
+  }
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    flex: none;
+    padding: 0 10px;
+    border-bottom: 1px solid var(--line);
+  }
+  .tab {
+    flex: 1 0 auto;
+    padding: 9px 7px 7px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .tab:hover {
+    color: var(--text);
+  }
+  .tab[aria-selected="true"] {
+    border-bottom-color: var(--accent);
+    color: var(--text);
+    font-weight: 600;
+  }
+  .tab:focus-visible {
+    outline-offset: -2px;
+  }
+  .tab-panel {
+    flex: 1;
+    min-height: 0;
+  }
+  .tab-panel:not(.active) {
+    display: none;
+  }
   .hint {
     overflow-wrap: anywhere;
     margin: 6px 0 2px;
@@ -892,9 +997,10 @@
     margin: 2px 0 8px;
   }
   .about-icon {
-    width: 36px;
+    width: 69px;
     height: 36px;
     flex: none;
+    object-fit: contain;
     filter: var(--goose-ink);
   }
   .about-line {

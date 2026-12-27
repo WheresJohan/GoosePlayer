@@ -415,6 +415,7 @@ pub fn init_mpv(app: &AppHandle) {
         if test_run {
             paths::log("mpv: test run, no sound output (ao=null)");
         }
+        crate::load_order::LOADS.note(); // Core recreation invalidates all prior entries.
         match handle.mpv().init(config, "main") {
             Ok(_) => {
                 let expected = expected_guard("main");
@@ -545,6 +546,11 @@ pub fn save_resume_now(app: &AppHandle) {
                 .and_then(|value| value.as_str().map(|s| s.to_string()))
         })
         .unwrap_or_else(|| "GoosePlayer".into());
+    if !crate::disk::may_save(&path, position, duration) {
+        return;
+    }
+    let source = crate::disk::playing(&path);
+    let legacy_ok = crate::disk::legacy_allowed(&path);
     let state = app.state::<Mutex<ResumeStore>>();
     let mut store = lock(&state);
     let resume_path = store.path().to_path_buf();
@@ -556,10 +562,10 @@ pub fn save_resume_now(app: &AppHandle) {
     let _ = crate::file_lock::with_file_lock(&resume_path, || {
         // Automatic saves, timers and exit must never imply an intentional
         // restart. Only the explicit Start over command may release suppression.
-        if !store.progress_allowed(&path) {
+        if !store.progress_allowed(&source) {
             return Ok(());
         }
-        if store.record_for_session(&path, position, duration) {
+        if store.record_for_session(&source, position, duration) {
             store.prune();
             let _ = store.save();
         }
@@ -572,7 +578,7 @@ pub fn save_resume_now(app: &AppHandle) {
                 position,
                 duration,
             };
-            let _ = crate::history::record(&conn, &record);
+            let _ = crate::history::record_on(&conn, &record, &source, legacy_ok);
         }
         Ok(())
     });

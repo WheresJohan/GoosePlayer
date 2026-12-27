@@ -174,6 +174,26 @@ fn hidden_or_system(_meta: &std::fs::Metadata) -> bool {
     false
 }
 
+/// The words for a folder that would not open. On a drive letter the reasons
+/// differ from a share's: there is no sign-in to make, and an unplugged drive
+/// answers like a missing folder.
+pub fn folder_error(path: &Path, error: &std::io::Error) -> String {
+    let code = error.raw_os_error();
+    let on_a_share = path.to_string_lossy().replace('/', "\\").starts_with("\\\\");
+    if !on_a_share {
+        match code {
+            Some(5) => return read_error_message(std::io::ErrorKind::PermissionDenied, None),
+            Some(21) => return "That drive is not ready. Check that a disc or card is in it.".into(),
+            Some(267) => return "That is a file, not a folder.".into(),
+            Some(2) | Some(3) if path.ancestors().last().is_some_and(|root| !root.exists()) => {
+                return "That drive is not connected.".into();
+            }
+            _ => {}
+        }
+    }
+    read_error_message(error.kind(), code)
+}
+
 /// The kind of a row: a folder, a media file or a playlist. `None` means the
 /// file is not shown at all (a text file, a subtitle, a picture).
 pub fn entry_kind(path: &Path, is_dir: bool) -> Option<&'static str> {
@@ -205,7 +225,7 @@ pub fn sort_rows(rows: &mut [BrowseEntry]) {
 /// smaller number so the "and N more" line can be proven without 2,001 files.
 pub fn list_folder(path: &Path, limit: usize) -> Result<(Vec<BrowseEntry>, usize), String> {
     let read = std::fs::read_dir(path)
-        .map_err(|error| read_error_message(error.kind(), error.raw_os_error()))?;
+        .map_err(|error| folder_error(path, &error))?;
 
     let mut rows: Vec<BrowseEntry> = Vec::new();
     let mut more = 0usize;

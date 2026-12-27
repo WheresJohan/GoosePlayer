@@ -8,6 +8,8 @@ export interface UiState {
   dockHovered: boolean;
   popover: "settings" | "subtitles" | "volume" | "chapters" | null;
   dialog: "goTo" | "openUrl" | "shortcuts" | "playlist" | "palette" | "history" | "queue" | "sleep" | "export" | "folders" | "library" | null;
+  /** The folder the folder browser opens with; null is the drive list. */
+  folderStart: string | null;
   drawer: boolean;
   mini: boolean;
   fullscreen: boolean;
@@ -38,6 +40,7 @@ export const ui = $state<UiState>({
   dockHovered: false,
   popover: null,
   dialog: null,
+  folderStart: null,
   drawer: false,
   mini: false,
   fullscreen: false,
@@ -124,8 +127,9 @@ export function dismissResumedToasts() {
   }
 }
 
-export function openPopover(which: UiState["popover"]) {
+export function openPopover(which: UiState["popover"], settingsSection = "playback") {
   ui.popover = which;
+  ui.settingsSection = settingsSection;
   ui.dialog = null;
   if (which) ui.drawer = false;
 }

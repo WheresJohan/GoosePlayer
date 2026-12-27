@@ -31,16 +31,20 @@ export async function getProp<T = unknown>(name: string, format: MpvFormat = "st
   }
 }
 
+export type PlaybackOwner = { token: number; attempt: number; session: number; entry: number };
+
+export type LoadResult = PlaybackOwner | "skipped" | "unbound" | null;
+
 /** Rust adds the local-load guard and any start time. */
 export async function loadMedia(
   path: string,
   start: number | null = null,
   session?: number,
-): Promise<void> {
-  await invoke(
-    "mpv_load",
-    session == null ? { path, start } : { path, start, session },
-  );
+  expectedVolume?: string,
+  attempt = 0,
+): Promise<LoadResult | "volume_refused" | "volume_refused_stop_failed" | null> {
+  const args = session == null ? { path, start, attempt } : { path, start, session, attempt };
+  return invoke("mpv_load", expectedVolume ? { ...args, expectedVolume } : args);
 }
 
 export async function onMpvEvent(handler: (event: MpvEvent) => void): Promise<() => void> {

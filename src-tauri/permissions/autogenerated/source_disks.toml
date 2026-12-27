@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-source-disks"
+description = "Enables the source_disks command without any pre-configured scope."
+commands.allow = ["source_disks"]
+
+[[permission]]
+identifier = "deny-source-disks"
+description = "Denies the source_disks command without any pre-configured scope."
+commands.deny = ["source_disks"]

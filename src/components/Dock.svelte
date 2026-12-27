@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Chapter } from "../lib/types";
+  import type { Chapter, DockTheme } from "../lib/types";
   import { formatTime } from "../lib/format";
   import Icon from "./Icon.svelte";
   import Timeline from "./Timeline.svelte";
@@ -17,6 +17,7 @@
     subtitleActive: boolean;
     hasNext?: boolean;
     visible: boolean;
+    dockTheme?: DockTheme;
     dockPosition?: "bottom" | "top";
     dockOpacity?: number;
     dockScale?: number;
@@ -29,6 +30,7 @@
     onTime: () => void;
     onVolume: () => void;
     onSubtitles: () => void;
+    onQueue?: () => void;
     onSettings: () => void;
     onFullscreen: () => void;
     onHover: (over: boolean) => void;
@@ -47,6 +49,7 @@
     subtitleActive,
     hasNext = false,
     visible,
+    dockTheme = "minimal",
     dockPosition = "bottom",
     dockOpacity = 1,
     dockScale = 1,
@@ -59,15 +62,25 @@
     onTime,
     onVolume,
     onSubtitles,
+    onQueue,
     onSettings,
     onFullscreen,
     onHover,
   }: Props = $props();
 
+  // The width the controls need before the last buttons leave the dock; the
+  // total time is hidden up to 760px (app.css). A larger size stops there.
+  let windowWidth = $state(window.innerWidth);
+  const fittingScale = $derived(
+    Math.min(dockScale, windowWidth <= 760 ? (windowWidth - 24) / 600 : (windowWidth - 48) / 700),
+  );
+
   const volumeIcon = $derived(muted || volume <= 0 ? "volume-muted" : volume < 55 ? "volume-low" : "volume");
 </script>
 
-<div class="dock" class:hidden={!visible} class:top={dockPosition === "top"} style={`--dock-opacity:${dockOpacity};--dock-scale:${dockScale}`} data-ui role="toolbar" tabindex="-1" aria-label="Playback controls" onpointerenter={() => onHover(true)} onpointerleave={() => onHover(false)}>
+<svelte:window bind:innerWidth={windowWidth} />
+
+<div class="dock" class:minimal={dockTheme === "minimal"} class:hidden={!visible} class:top={dockPosition === "top"} style={`--dock-opacity:${dockOpacity};--dock-scale:${fittingScale}`} data-ui role="toolbar" tabindex="-1" aria-label="Playback controls" onpointerenter={() => onHover(true)} onpointerleave={() => onHover(false)}>
   {#if onPrevFile}
     <button class="icon-btn" onclick={onPrevFile} aria-label="Previous file" title="Previous file (P)">
       <span class="flip-x"><Icon name="skip" size={20} /></span>
@@ -117,6 +130,12 @@
     <Icon name="subtitles" size={21} />
     {#if subtitleActive}<span class="dot"></span>{/if}
   </button>
+
+  {#if onQueue}
+    <button class="icon-btn" onclick={onQueue} aria-haspopup="dialog" aria-label="Play queue" title="Play queue (Ctrl+Shift+Q)">
+      <Icon name="queue" size={21} />
+    </button>
+  {/if}
 
   <button class="icon-btn" onclick={onSettings} aria-label="Settings" title="Settings">
     <Icon name="settings" size={21} />

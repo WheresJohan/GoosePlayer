@@ -1,12 +1,15 @@
 <p align="center">
-  <img src="src/lib/assets/gooseplayer-icon.svg" alt="GoosePlayer logo: outline of a goose" width="160">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="src/lib/assets/gooseplayer-logo-black.png">
+    <img src="src/lib/assets/gooseplayer-logo-white.png" alt="GoosePlayer goose logo" width="240">
+  </picture>
 </p>
 
 # GoosePlayer
 
 GoosePlayer is a Windows desktop media player for local video and audio, with a compact interface built around a playback dock. It combines the `libmpv` playback engine with a native YouTube view and tools for managing a personal video collection.
 
-> **Release 0.8.1:** GoosePlayer 0.8.1 is available as an unsigned x64 NSIS installer for Windows; see [Current availability](#current-availability).
+> **Release 0.8.2:** GoosePlayer 0.8.2 is available as an unsigned x64 NSIS installer for Windows; see [Current availability](#current-availability).
 
 ## Screenshots
 
@@ -40,7 +43,7 @@ GoosePlayer 0.8.0 was tested on 64-bit Windows 11. Other versions of Windows are
 
 ## Current availability
 
-GoosePlayer 0.8.1 is available as an x64 NSIS installer for Windows (`GoosePlayer_0.8.1_x64-setup.exe`) on the [GitHub Releases page](https://github.com/WheresJohan/GoosePlayer/releases).
+GoosePlayer 0.8.2 is available as an x64 NSIS installer for Windows (`GoosePlayer_0.8.2_x64-setup.exe`) on the [GitHub Releases page](https://github.com/WheresJohan/GoosePlayer/releases).
 
 **Windows installer notice:** This installer is unsigned (it has no Windows Authenticode signature). Windows may show an unknown publisher or a SmartScreen warning. Download and install at your own risk.
 

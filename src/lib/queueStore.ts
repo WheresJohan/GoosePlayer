@@ -139,6 +139,22 @@ export class QueueStore {
     }
   }
 
+  private deferredRevision = -1;
+
+  get queueRevision() { return this.revision; }
+
+  /** Disk naming may update this list while its first native load is pending. */
+  deferPlaybackSave(): void {
+    this.deferredRevision = this.revision;
+  }
+
+  finishPlaybackSave(): void {
+    if (this.deferredRevision !== this.revision) return;
+    this.deferredRevision = -1;
+    const { entries, currentIndex } = this.state;
+    void this.enqueuePersist(entries, currentIndex, ++this.revision, false);
+  }
+
   /** Replace the order/current occurrence from the live playback queue. */
   replaceFromPlayback(items: QueueItem[], index: number, persist = true): void {
     const entries = queueEntriesFromItems(items);
@@ -151,6 +167,19 @@ export class QueueStore {
     if (persist && entries.length) {
       void this.enqueuePersist(entries, currentIndex, revision, false);
     }
+  }
+
+  /** Give entries another kind, in the visible list and the rollback copy. */
+  setKinds(kindOf: (source: string, kind?: string) => string | undefined, persist = true): void {
+    const change = (entries: QueueStoreEntry[]) =>
+      entries.map((entry) => ({ ...entry, kind: kindOf(entry.source, entry.kind) }));
+    this.baseline = { ...this.baseline, entries: change(this.baseline.entries) };
+    const { currentIndex } = this.state;
+    const entries = change(this.state.entries);
+    this.emit({ ...this.state, entries });
+    if (!persist || !entries.length || this.deferredRevision === this.revision) return;
+    this.revision += 1;
+    void this.enqueuePersist(entries, currentIndex, this.revision, false);
   }
 
   /** Player moved to another occurrence without changing the list order. */
@@ -292,6 +321,8 @@ export class QueueStore {
       source: item.source,
       title: item.title,
       position: index,
+      kind: item.kind,
+      duration: item.duration,
     }));
     const oldPlaying = this.currentUid(this.state.entries, this.state.currentIndex);
     const playingSource = this.state.entries[this.state.currentIndex]?.source;
@@ -328,8 +359,28 @@ export class QueueStore {
     if (from === to || from < 0 || from >= before.length || to < 0 || to >= before.length) {
       return;
     }
-    const playing = this.currentUid(before, this.state.currentIndex);
-    const moved = reorder(before, from, to).map((entry, index) => ({ ...entry, position: index }));
+    await this.applyOrder(reorder(before, from, to));
+  }
+
+  async shuffleUpcoming(): Promise<void> {
+    const { entries, currentIndex } = this.state;
+    const first = currentIndex + 1;
+    if (currentIndex < 0 || entries.length - first < 2) return;
+    this.ensureBaseline();
+    const order = entries.slice();
+    for (let i = order.length - 1; i > first; i--) {
+      const j = first + Math.floor(Math.random() * (i - first + 1));
+      [order[i], order[j]] = [order[j], order[i]];
+    }
+    if (order.every((entry, i) => entry === entries[i])) {
+      [order[first], order[first + 1]] = [order[first + 1], order[first]];
+    }
+    await this.applyOrder(order);
+  }
+
+  private async applyOrder(order: QueueStoreEntry[]): Promise<void> {
+    const playing = this.currentUid(this.state.entries, this.state.currentIndex);
+    const moved = order.map((entry, index) => ({ ...entry, position: index }));
     const currentIndex = this.indexOfUid(moved, playing);
     this.revision += 1;
     const revision = this.revision;

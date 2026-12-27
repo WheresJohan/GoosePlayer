@@ -22,6 +22,8 @@
     backdrop?: string;
     /** Fired when a Continue watching tile is activated. */
     onresume?: (id: string) => void;
+    /** Fired by a right-click or the menu key on a Continue watching tile. */
+    onitemmenu?: (event: MouseEvent, id: string) => void;
     /** Fired by the Open file / Open link / Shortcuts nav actions. */
     onopenFile?: () => void;
     onopenLink?: () => void;
@@ -44,6 +46,7 @@
     items = [],
     backdrop = "",
     onresume = () => {},
+    onitemmenu = () => {},
     onopenFile = () => {},
     onopenLink = () => {},
     onopenFolders = () => {},
@@ -153,6 +156,7 @@
               class="tile"
               aria-label={`Resume ${item.title}${item.positionLabel ? `, ${item.positionLabel}` : ""}`}
               onclick={() => onresume(item.id)}
+              oncontextmenu={(event) => onitemmenu(event, item.id)}
             >
               <div class="tile-picture" style={item.backdrop ? `--tile-backdrop: url("${item.backdrop.replace(/"/g, "%22")}")` : undefined}>
                 <span class="tile-play" aria-hidden="true">▶</span>
@@ -244,10 +248,11 @@
   }
 
   .brand-logo {
-    width: 30px;
+    width: 69px;
     height: 30px;
     flex: none;
-    filter: var(--goose-ink) drop-shadow(0 0 8px var(--accent, #f5b45c));
+    object-fit: contain;
+    filter: var(--goose-ink) drop-shadow(0 0 8px #f5a23f);
   }
 
   .nav-actions,

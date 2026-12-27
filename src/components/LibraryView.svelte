@@ -1,9 +1,13 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import Modal from "./Modal.svelte";
+  import Icon from "./Icon.svelte";
   import { player } from "../lib/player.svelte";
-  import { notify, openDialog, closeDialog, openPopover } from "../lib/state.svelte";
+  import { notify, openDialog, closeDialog, openPopover, ui } from "../lib/state.svelte";
+  import { folderHolding, folderOf } from "../lib/browse";
   import { api, type LibraryRow } from "../lib/api";
+  import { fromKeyboard, openContextMenu } from "../lib/contextMenu.svelte";
+  import { libraryMenu } from "../lib/itemMenus";
 
   // G4.7: the grid of the video library. Title, year and kind on every tile,
   // 60 tiles at a time, a search over the local table, and sorting by title,
@@ -15,6 +19,8 @@
   let query = $state("");
   let sort = $state<"title" | "year" | "added">("title");
   let sources = $state<string[]>([]);
+  // Tracked folders that cannot be read now. They stay tracked.
+  let offline = $state<string[]>([]);
   let busy = $state(false);
   let message = $state("");
   let focusIndex = $state(-1);
@@ -42,11 +48,26 @@
       .then((list) => { sources = list; })
       .catch(() => undefined);
     void Promise.all([refresh(), loadSources]).then(() => {
+      if (mounted) void checkSources();
       // Don't claim source stamps for a mount that closed during initialization.
       if (mounted && player.settings.libraryScanOnOpen) void scanOnOpen();
     });
     return () => { mounted = false; };
   });
+
+  // On its own: a share that does not answer must not hold the list back.
+  async function checkSources() {
+    try {
+      offline = sources.length ? await api.libraryOfflineSources() : [];
+    } catch {
+      offline = [];
+    }
+  }
+
+  function browseFolder(path: string) {
+    ui.folderStart = path;
+    openDialog("folders");
+  }
 
   async function scanOnOpen() {
     if (!sources.length) return;
@@ -97,6 +118,7 @@
   async function scan() {
     busy = true;
     message = "Scanning…";
+    void checkSources();
     try {
       const summary = await api.libraryScan();
       message =
@@ -115,8 +137,10 @@
 
   async function addFolder() {
     try {
+      const before = sources.length;
       sources = await api.libraryAddSource();
-      await scan();
+      // The same list back means the folder dialog was cancelled.
+      if (sources.length !== before) await scan();
     } catch (problem) {
       message = String(problem);
     }
@@ -125,6 +149,7 @@
   async function removeFolder(path: string) {
     try {
       sources = await api.libraryRemoveSource(path);
+      message = `${path} is no longer tracked. Its files are still on disk.`;
       await refresh(0);
     } catch (problem) {
       message = String(problem);
@@ -133,11 +158,26 @@
 
   async function openRow(row: LibraryRow) {
     try {
-      await player.openPaths([row.path]);
-      closeDialog();
+      // A file on a disconnected folder, or on another disk under the same
+      // letter, does not open; the Library stays then and marks it.
+      player.libraryOpen = row.path;
+      if (await player.openPaths([row.path])) closeDialog();
+      else void checkSources();
     } catch (problem) {
       notify(String(problem), { tone: "warn" });
     }
+  }
+
+  function openMenu(event: MouseEvent, row: LibraryRow | undefined, anchor?: Element | null) {
+    if (!row) return;
+    openContextMenu(event, row.title, libraryMenu(row, () => void openRow(row), () => openFix(row), () => void checkSources()), anchor);
+  }
+
+  // The arrow keys move a highlight, not the DOM focus: the menu key then
+  // reaches the grid itself and means the highlighted tile.
+  function gridMenu(event: MouseEvent) {
+    if (event.target !== event.currentTarget || !fromKeyboard(event)) return;
+    openMenu(event, rows[focusIndex], gridEl?.querySelector(`[data-tile="${focusIndex}"]`));
   }
 
   function moveFocus(delta: number) {
@@ -172,8 +212,7 @@
   }
 
   // G4.7: "Fix match" — a title and a year, a search, then a pick.
-  function openFix() {
-    const row = rows[focusIndex];
+  function openFix(row: LibraryRow | undefined = rows[focusIndex]) {
     if (!row) return;
     fixSearchToken += 1;
     fixTargetId = row.id;
@@ -263,8 +302,8 @@
       </select>
       <button class="btn small" onclick={() => void scan()} disabled={busy}>Scan now</button>
       <button class="btn small ghost" onclick={() => void addFolder()}>Add a folder…</button>
-      <button class="btn small ghost" onclick={openFix} disabled={focusIndex < 0}>Fix match…</button>
-      <button class="btn small ghost" onclick={() => openPopover("settings")}>TMDB key…</button>
+      <button class="btn small ghost" onclick={() => openFix()} disabled={focusIndex < 0}>Fix match…</button>
+      <button class="btn small ghost" onclick={() => openPopover("settings", "online")}>TMDB key…</button>
     </div>
 
     {#if fixOpen}
@@ -289,21 +328,28 @@
     {/if}
 
     {#if sources.length}
-      <div class="sources">
+      <ul class="sources" aria-label="Tracked folders">
         {#each sources as source (source)}
-          <span class="chip" title={source}>
-            <span class="chip-name">{source}</span>
-            <button class="chip-btn" aria-label={`Remove ${source}`} onclick={() => void removeFolder(source)}>✕</button>
-          </span>
+          <li class="source">
+            <Icon name="folder" size={15} />
+            <span class="source-path" title={source}>{source}</span>
+            {#if offline.includes(source)}<span class="offline">Not connected</span>{/if}
+            <button class="btn small ghost" aria-label={`Browse ${source}`} onclick={() => browseFolder(source)}>Browse</button>
+            <button class="btn small ghost" aria-label={`Untrack folder ${source}`} onclick={() => void removeFolder(source)}>Untrack folder</button>
+          </li>
         {/each}
-      </div>
+      </ul>
+      <p class="hint">
+        Folders stay here until you untrack them. Untracking never deletes files, and the titles and posters you matched come back if you add the folder again.
+        {#if offline.length}A folder that is not connected, or whose drive letter now belongs to another disk, keeps its entries; connect its disk again, then choose Scan now.{/if}
+      </p>
     {:else}
       <p class="hint">Add a folder of your own files; GoosePlayer reads it and never writes there.</p>
     {/if}
 
     {#if message}<p class="message" role="status">{message}</p>{/if}
 
-    <div class="grid" bind:this={gridEl} role="listbox" aria-label="Library" tabindex="0" onkeydown={onKey}>
+    <div class="grid" bind:this={gridEl} role="listbox" aria-label="Library" tabindex="0" onkeydown={onKey} oncontextmenu={gridMenu}>
       {#each rows as row, index (row.path)}
         <button
           class="tile"
@@ -311,9 +357,11 @@
           role="option"
           aria-selected={index === focusIndex}
           data-tile={index}
-          title={`${row.title}${row.year ? ` (${row.year})` : ""}`}
+          class:away={folderHolding(row.path, offline)}
+          title={`${row.title}${row.year ? ` (${row.year})` : ""}\n${row.path}`}
           onclick={() => (focusIndex = index)}
           ondblclick={() => void openRow(row)}
+          oncontextmenu={(event) => openMenu(event, row)}
           onfocus={() => (focusIndex = index)}
         >
           {#if posters[row.id]}
@@ -322,6 +370,7 @@
             <span class="poster plain"><span>{row.title.slice(0, 1)}</span></span>
           {/if}
           <span class="title">{row.title}</span>
+          <span class="where"><bdi>{folderOf(row.path)}</bdi></span>
           <span class="meta">{[yearOf(row), kindOf(row), row.watched ? "Watched" : ""].filter(Boolean).join(" · ")}</span>
           {#if !row.watched && (row.progress ?? 0) > 0}
             <span
@@ -336,12 +385,13 @@
         </button>
       {/each}
       {#if !rows.length && !busy}
-        <p class="empty-notice">{!sources.length ? "The library is empty." : query.trim() ? `Nothing in the library matches “${query.trim()}”.` : "Nothing in the library yet. Scan now."}</p>
+        <p class="empty-notice">{!sources.length ? "The library is empty." : query.trim() ? `Nothing in the library matches “${query.trim()}”.` : "No videos in the library yet. Scan now, or browse a folder to open any file in it."}</p>
       {/if}
     </div>
 
     <footer class="foot">
       <span>{rows.length} of {total}</span>
+      <span class="selected" title={rows[focusIndex]?.path}>{rows[focusIndex]?.path ?? ""}</span>
       {#if rows.length < total}
         <button class="btn small" onclick={() => void refresh(rows.length)} disabled={busy}>More</button>
       {/if}
@@ -383,8 +433,37 @@
   }
   .sources {
     display: flex;
-    gap: 6px;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 4px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    max-height: 132px;
+    overflow-y: auto;
+  }
+  .source {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px 4px 10px;
+    border-radius: 8px;
+    background: rgba(var(--tint), 0.06);
+    font-size: 12px;
+  }
+  .source-path {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .source .btn {
+    flex: none;
+  }
+  .offline {
+    flex: none;
+    font-size: 11px;
+    color: var(--danger);
   }
   .fix {
     display: flex;
@@ -429,29 +508,6 @@
   }
   .fix-result:hover {
     background: rgba(var(--tint), 0.1);
-  }
-  .chip {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 3px 4px 3px 8px;
-    border-radius: 999px;
-    background: rgba(var(--tint), 0.08);
-    font-size: 11.5px;
-    max-width: 340px;
-  }
-  .chip-name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .chip-btn {
-    border: 0;
-    background: transparent;
-    color: inherit;
-    font-size: 11px;
-    opacity: 0.7;
-    padding: 0 4px;
   }
   .hint,
   .message {
@@ -505,6 +561,25 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  /* The end of the folder tells two copies apart, so the start is cut. */
+  .where {
+    font-size: 11px;
+    opacity: 0.6;
+    direction: rtl;
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tile.away {
+    opacity: 0.5;
+  }
+  .selected {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .meta {
     font-size: 11px;
     opacity: 0.6;
@@ -535,6 +610,9 @@
     gap: 10px;
     font-size: 11px;
     opacity: 0.7;
+  }
+  .foot > :not(.selected) {
+    flex: none;
   }
   .keys {
     margin-left: auto;

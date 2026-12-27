@@ -9,9 +9,11 @@
   import { askOwner } from "../lib/confirm";
   import { formatTime } from "../lib/format";
   import { player } from "../lib/player.svelte";
+  import { openContextMenu } from "../lib/contextMenu.svelte";
+  import { recentMenu } from "../lib/itemMenus";
 
-  let { onresume = (source: string, position: number) => undefined, onclose = () => undefined }: {
-    onresume?: (source: string, position: number) => void;
+  let { onresume = (source: string, position: number, volume?: string) => undefined, onclose = () => undefined }: {
+    onresume?: (source: string, position: number, volume?: string) => void;
     onclose?: () => void;
   } = $props();
 
@@ -66,7 +68,7 @@
 
   async function clearOne(entry: HistoryEntry) {
     try {
-      await historyApi.clearOne(entry.source);
+      await historyApi.clearOne(entry.source, entry.volume);
       entries = entries.filter((e) => e.id !== entry.id);
       // The shared home list drops the tile immediately, then agrees with storage.
       player.history = player.history.filter((item) => item.source !== entry.source);
@@ -76,10 +78,18 @@
     }
   }
 
+  function openMenu(event: MouseEvent, entry: HistoryEntry) {
+    const row = event.currentTarget as Element;
+    openContextMenu(event, entry.title || entry.source, recentMenu(entry, row, () => void resume(entry), () => {
+      entries = entries.filter((e) => e.id !== entry.id);
+    }));
+  }
+
   async function resume(entry: HistoryEntry) {
     try {
-      const position = await historyApi.resume(entry.source, true);
-      onresume(entry.source, position ?? entry.position);
+      const position = await historyApi.resume(entry.source, true, entry.volume);
+      if (entry.volume === undefined) onresume(entry.source, position ?? entry.position);
+      else onresume(entry.source, position ?? entry.position, entry.volume);
     } catch (e) {
       error = String(e);
     }
@@ -130,7 +140,7 @@
   {:else}
     <ul class="history-list" aria-label="History entries">
       {#each entries as entry (entry.id)}
-        <li class="history-item">
+        <li class="history-item" oncontextmenu={(event) => openMenu(event, entry)}>
           <button
             class="history-main"
             aria-label={`Play ${entry.title || entry.source} from ${formatTime(entry.position)}`}
@@ -148,6 +158,7 @@
           <button
             class="btn small ghost danger"
             aria-label={`Remove ${entry.title || entry.source} from history`}
+            title="Remove from history and forget the resume point"
             onclick={() => void clearOne(entry)}
           >Remove</button>
         </li>

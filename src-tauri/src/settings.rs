@@ -37,6 +37,14 @@ impl Default for MediaServer {
     }
 }
 
+/// The disk a library folder was on when it was tracked (see `volume::id`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SourceVolume {
+    pub path: String,
+    pub volume: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SubtitleStyle {
@@ -84,6 +92,8 @@ pub struct Settings {
     pub repeat: String,
     pub screenshot_dir: String,
     pub screenshot_include_subs: bool,
+    /// "minimal" | "classic" (the look of 0.8.1 and older).
+    pub dock_theme: String,
     pub dock_position: String,
     pub dock_opacity: f64,
     pub dock_size: f64,
@@ -123,6 +133,9 @@ pub struct Settings {
     pub media_servers: Vec<MediaServer>,
     /// G4.1: the folders the video library scans.
     pub library_sources: Vec<String>,
+    /// 0.8.2: the disks of those folders. A folder without an entry comes from
+    /// an older version, or its disk has no lasting identity.
+    pub library_volumes: Vec<SourceVolume>,
     /// G4.1 (default true): scan when the Library opens and a source changed.
     pub library_scan_on_open: bool,
     /// G4.1: the last stamp of each source folder (`<mtime_ms>|<path>`), so an
@@ -151,6 +164,7 @@ impl Default for Settings {
             repeat: "off".into(),
             screenshot_dir: String::new(),
             screenshot_include_subs: true,
+            dock_theme: "minimal".into(),
             dock_position: "bottom".into(),
             dock_opacity: 1.0,
             dock_size: 1.0,
@@ -173,6 +187,7 @@ impl Default for Settings {
             shares: Vec::new(),
             media_servers: Vec::new(),
             library_sources: Vec::new(),
+            library_volumes: Vec::new(),
             library_scan_on_open: true,
             library_scan_stamps: Vec::new(),
             check_updates_at_start: false,
@@ -257,6 +272,9 @@ impl Settings {
         if !matches!(self.repeat.as_str(), "off" | "one" | "all") {
             self.repeat = "off".into();
         }
+        if !matches!(self.dock_theme.as_str(), "minimal" | "classic") {
+            self.dock_theme = "minimal".into();
+        }
         if !matches!(self.dock_position.as_str(), "bottom" | "top") {
             self.dock_position = "bottom".into();
         }
@@ -308,6 +326,25 @@ impl Settings {
         clean_shares(&mut self.shares);
         clean_servers(&mut self.media_servers);
         self.library_sources = clean_sources(std::mem::take(&mut self.library_sources));
+        // Untracking a folder forgets its disk, so it can be tracked anew.
+        let sources = &self.library_sources;
+        self.library_volumes
+            .retain(|kept| sources.iter().any(|source| same_source(source, &kept.path)));
+    }
+
+    pub fn volume_of(&self, source: &str) -> Option<&str> {
+        self.library_volumes
+            .iter()
+            .find(|kept| same_source(&kept.path, source))
+            .map(|kept| kept.volume.as_str())
+    }
+
+    /// Remember the disk of a tracked folder, unless one is known already.
+    pub fn remember_volume(&mut self, source: &str, volume: String) {
+        if self.volume_of(source).is_none() {
+            self.library_volumes.push(SourceVolume { path: source.to_string(), volume });
+            self.validate();
+        }
     }
 }
 
@@ -412,19 +449,41 @@ pub fn clean_servers(list: &mut Vec<MediaServer>) {
     *list = out;
 }
 
+pub const MAX_SOURCES: usize = 20;
+
+/// One library folder's path: on a drive, or on a network share. The slash at
+/// the end goes, except on a drive's root, so one folder has one spelling.
+fn clean_source_path(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if !trimmed.contains(":\\") {
+        return clean_share_path(trimmed);
+    }
+    let bare = trimmed.trim_end_matches('\\');
+    Some(if bare.ends_with(':') { format!("{bare}\\") } else { bare.to_string() })
+}
+
+/// Whether two texts name the same library folder, the way Windows compares.
+pub fn same_source(a: &str, b: &str) -> bool {
+    let key = |text: &str| {
+        crate::library::same_file_key(Path::new(text.trim()))
+            .trim_end_matches('\\')
+            .to_string()
+    };
+    key(a) == key(b)
+}
+
 /// G4.1: at most 20 library folders, absolute, no duplicates.
 pub fn clean_sources(list: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for source in list {
-        let text = source.trim();
-        if text.is_empty() || !text.contains(":\\") {
+        let Some(text) = clean_source_path(&source) else {
+            continue;
+        };
+        if out.iter().any(|kept| same_source(kept, &text)) {
             continue;
         }
-        if out.iter().any(|kept| kept.eq_ignore_ascii_case(text)) {
-            continue;
-        }
-        out.push(text.to_string());
-        if out.len() >= 20 {
+        out.push(text);
+        if out.len() >= MAX_SOURCES {
             break;
         }
     }
@@ -448,6 +507,18 @@ pub fn save_to(path: &Path, settings: &Settings) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_theme_defaults_to_minimal_and_keeps_classic() {
+        let load = |json: &str| {
+            let mut settings: Settings = serde_json::from_str(json).unwrap();
+            settings.validate();
+            settings.dock_theme
+        };
+        assert_eq!(load("{}"), "minimal", "a file from 0.8.1 has no dock theme");
+        assert_eq!(load(r#"{"dockTheme":"classic"}"#), "classic");
+        assert_eq!(load(r#"{"dockTheme":"neon"}"#), "minimal");
+    }
 
     #[test]
     fn language_codes_are_cleaned_and_capped() {

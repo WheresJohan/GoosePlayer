@@ -704,12 +704,48 @@ input[type="color"] {
   position: relative;
 }
 
+/* The minimal look: a slim flat bar. Without this class the dock is "classic". */
+.dock.minimal {
+  gap: 4px;
+  padding: 3px 8px;
+  border-color: transparent;
+  border-radius: 12px;
+  box-shadow: none;
+}
+
+.dock.minimal .play-button {
+  width: 36px;
+  height: 36px;
+  background: transparent;
+  color: var(--glass-text);
+}
+
+.dock.minimal .play-button:hover {
+  background: rgba(255, 255, 255, 0.16);
+  transform: none;
+}
+
+.dock.minimal .timeline {
+  margin: 0 8px;
+}
+
+.dock.minimal .timeline .track {
+  height: 3px;
+}
+
+.dock.minimal .timeline .knob {
+  width: 9px;
+  height: 9px;
+  margin-left: -4.5px;
+  box-shadow: none;
+}
+
 /* ---------- timeline ---------- */
 
 .timeline {
   position: relative;
   flex: 1;
-  min-width: 120px;
+  min-width: 80px;
   height: 30px;
   display: flex;
   align-items: center;

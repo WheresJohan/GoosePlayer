@@ -35,6 +35,32 @@ export function crumbs(path: string): Crumb[] {
   return out;
 }
 
+/// One spelling per folder: Windows ignores case, the slash used and a slash at
+/// the end.
+function pathKey(path: string): string {
+  return path.trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+}
+
+export function samePath(a: string, b: string): boolean {
+  return pathKey(a) === pathKey(b);
+}
+
+/// The listed folder that is `path` or holds it, by whole names: `D:\Films`
+/// does not hold `D:\Films2`. An exact match goes first.
+export function folderHolding(path: string, folders: string[]): string | undefined {
+  const key = pathKey(path);
+  return (
+    folders.find((folder) => pathKey(folder) === key) ??
+    folders.find((folder) => key.startsWith(`${pathKey(folder)}\\`))
+  );
+}
+
+/// The folder a file sits in, for telling two files with one name apart.
+export function folderOf(path: string): string {
+  const folder = path.slice(0, Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/")));
+  return folder.endsWith(":") ? `${folder}\\` : folder;
+}
+
 /// A file size in the words of the list: 0 B, 4.2 MB, 1.2 GB.
 export function formatSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "";
@@ -61,6 +87,7 @@ export function formatWhen(ms: number): string {
 /// The kind in the list's own words.
 export function kindLabel(kind: string): string {
   if (kind === "folder") return "Folder";
+  if (kind === "drive") return "Drive";
   if (kind === "playlist") return "Playlist";
   if (kind === "media") return "Media";
   return kind;

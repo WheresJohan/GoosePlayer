@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::recent_hidden;
 use crate::resume::ResumeStore;
 use tauri_plugin_libmpv::MpvExt;
 
@@ -60,6 +61,9 @@ pub struct HistoryEntry {
     pub position: f64,
     pub duration: f64,
     pub updated: i64,
+    /// The disk the file was on (`disk.rs`); empty when it is not known.
+    #[serde(default)]
+    pub volume: String,
 }
 
 /// Input for an upsert.
@@ -221,9 +225,24 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
             tmdb_fetched_at INTEGER NOT NULL DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS idx_library_title ON library(title COLLATE NOCASE);
-        CREATE INDEX IF NOT EXISTS idx_library_added ON library(added DESC);",
+        CREATE INDEX IF NOT EXISTS idx_library_added ON library(added DESC);
+        -- 0.8.2: the matches of files whose folder was untracked. A row goes
+        -- back to `library` when the same file is scanned again. A new table
+        -- needs no version step: an older build never reads it.
+        CREATE TABLE IF NOT EXISTS library_saved_match (
+            source_key TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            year INTEGER,
+            tmdb_id INTEGER NOT NULL,
+            poster TEXT NOT NULL,
+            size INTEGER NOT NULL,
+            file_time INTEGER NOT NULL,
+            tmdb_fetched_at INTEGER NOT NULL
+        );",
     )
     .map_err(|e| format!("Could not create the history schema: {e}"))?;
+    recent_hidden::ensure_schema(conn)?;
     let version: i32 = conn
         .query_row(
             "SELECT value FROM schema_meta WHERE key = 'version'",
@@ -241,6 +260,12 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     // The scan touches only empty keys, so a migrated database costs one
     // indexed-by-default-empty lookup.
     backfill_library_source_keys(conn)?;
+    // Here and not above: a table from before v5 gets the column in `migrate`.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_library_source_key ON library(source_key)",
+        [],
+    )
+    .map_err(|e| format!("Could not index the library: {e}"))?;
     Ok(())
 }
 
@@ -334,20 +359,50 @@ fn entry_from_row(row: &Row<'_>) -> Result<HistoryEntry, rusqlite::Error> {
         position: row.get("position")?,
         duration: row.get("duration")?,
         updated: row.get("updated")?,
+        volume: crate::disk::named_in(&row.get::<_, String>("source_key")?).to_string(),
     })
 }
 
 /// Insert or update a played item. The source key is the identity; a second
 /// play of the same file overwrites the position/duration/title so the latest
 /// session always wins. Returns the affected entry.
+#[allow(dead_code)]
 pub fn record(conn: &Connection, record: &HistoryRecord) -> Result<HistoryEntry, String> {
+    record_on(conn, record, &record.source, false)
+}
+
+/// As `record`, for the row of `source`: the path on one disk (`disk.rs`). A
+/// row from before disks were recorded becomes this disk's row, if it may
+/// (`legacy_ok`) and its video has the same length; otherwise it stays as it is.
+pub fn record_on(
+    conn: &Connection,
+    record: &HistoryRecord,
+    source: &str,
+    legacy_ok: bool,
+) -> Result<HistoryEntry, String> {
     if record.source.trim().is_empty() {
         return Err("A history entry needs a source.".into());
     }
     if !record.position.is_finite() || !record.duration.is_finite() {
         return Err("History positions and durations must be finite numbers.".into());
     }
-    let key = source_key(&record.source);
+    let key = source_key(source);
+    if legacy_ok && !crate::disk::named_in(&key).is_empty() && !has_row(conn, source) {
+        if let Some(old) = get_by_key(conn, &source_key(&record.source)) {
+            // The length is not known yet: wait, or this video would get a row
+            // of its own before the two can be compared.
+            if record.duration <= 0.0 {
+                return Ok(old);
+            }
+            if old.duration <= 0.0 || crate::disk::same_length(old.duration, record.duration) {
+                conn.execute(
+                    "UPDATE history SET source_key = ?1 WHERE id = ?2",
+                    params![key, old.id],
+                )
+                .map_err(|e| format!("Could not update the history: {e}"))?;
+            }
+        }
+    }
     let stamp = now();
     conn.execute(
         "INSERT INTO history(source_key, source, title, kind, position, duration, updated)
@@ -375,13 +430,24 @@ pub fn record(conn: &Connection, record: &HistoryRecord) -> Result<HistoryEntry,
 
 fn get_by_key(conn: &Connection, key: &str) -> Option<HistoryEntry> {
     conn.query_row(
-        "SELECT id, source, title, kind, position, duration, updated FROM history WHERE source_key = ?1",
+        "SELECT id, source_key, source, title, kind, position, duration, updated FROM history WHERE source_key = ?1",
         params![key],
         entry_from_row,
     )
     .optional()
     .ok()
     .flatten()
+}
+
+pub fn has_row(conn: &Connection, source: &str) -> bool {
+    get_by_key(conn, &source_key(source)).is_some()
+}
+
+/// Position and duration of a row that was played at all.
+pub fn point_of(conn: &Connection, source: &str) -> Option<(f64, f64)> {
+    get_by_key(conn, &source_key(source))
+        .filter(|entry| entry.position > 0.0)
+        .map(|entry| (entry.position, entry.duration))
 }
 
 /// Look up the resume position for a source (used by A5 Continue watching).
@@ -404,10 +470,11 @@ pub fn resume_position(conn: &Connection, source: &str, enabled: bool) -> Option
 /// List recent items, newest first.
 pub fn recent(conn: &Connection, limit: i64) -> Result<Vec<HistoryEntry>, String> {
     let mut stmt = conn
-        .prepare(
-            "SELECT id, source, title, kind, position, duration, updated
-             FROM history ORDER BY updated DESC LIMIT ?1",
-        )
+        .prepare(&format!(
+            "SELECT id, source_key, source, title, kind, position, duration, updated
+             FROM history WHERE {} ORDER BY updated DESC LIMIT ?1",
+            recent_hidden::VISIBLE
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![limit.max(1)], entry_from_row)
@@ -424,10 +491,11 @@ pub fn recent(conn: &Connection, limit: i64) -> Result<Vec<HistoryEntry>, String
 pub fn in_progress(conn: &Connection, limit: i64) -> Result<Vec<HistoryEntry>, String> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT id, source, title, kind, position, duration, updated
+            "SELECT id, source_key, source, title, kind, position, duration, updated
              FROM history
-             WHERE {IN_PROGRESS_WHERE}
-             ORDER BY updated DESC LIMIT ?2"
+             WHERE {IN_PROGRESS_WHERE} AND {}
+             ORDER BY updated DESC LIMIT ?2",
+            recent_hidden::VISIBLE
         ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -457,13 +525,15 @@ pub fn like_contains_pattern(query: &str) -> String {
 pub fn search(conn: &Connection, query: &str, limit: i64) -> Result<Vec<HistoryEntry>, String> {
     let pattern = like_contains_pattern(query);
     let mut stmt = conn
-        .prepare(
-            "SELECT id, source, title, kind, position, duration, updated
+        .prepare(&format!(
+            "SELECT id, source_key, source, title, kind, position, duration, updated
              FROM history
-             WHERE title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
-                OR source LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+             WHERE (title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                OR source LIKE ?1 ESCAPE '\\' COLLATE NOCASE)
+               AND {}
              ORDER BY updated DESC LIMIT ?2",
-        )
+            recent_hidden::VISIBLE
+        ))
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![pattern, limit.max(1)], entry_from_row)
@@ -488,6 +558,15 @@ pub fn clear_source(conn: &Connection, source: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// "Remove from Recent": hide one row from the Recent lists. Its resume point
+/// and the library's watched state, which read the same row, stay.
+pub fn remove_recent(conn: &Connection, store: &ResumeStore, id: i64) -> Result<(), String> {
+    match recent_hidden::source_of(conn, id)? {
+        Some(source) => recent_hidden::hide(conn, id, &store.live_sessions(&source)),
+        None => Ok(()),
+    }
+}
+
 /// Delete every in-progress history row using the same predicate as the home
 /// list, without its 20-row display limit, and return the removed sources so
 /// their resume entries can be cleared too.
@@ -496,11 +575,12 @@ pub fn clear_in_progress(conn: &Connection) -> Result<Vec<String>, String> {
     let sources: Vec<String> = {
         let mut stmt = tx
             .prepare(&format!(
-                "SELECT source FROM history WHERE {IN_PROGRESS_WHERE} ORDER BY updated DESC"
+                "SELECT source, source_key FROM history
+                 WHERE {IN_PROGRESS_WHERE} ORDER BY updated DESC"
             ))
             .map_err(|e| format!("Could not list the recent videos: {e}"))?;
         let rows = stmt
-            .query_map(params![1.0 - END_FRACTION], |row| row.get::<_, String>(0))
+            .query_map(params![1.0 - END_FRACTION], recent_hidden::stored_source)
             .map_err(|e| format!("Could not list the recent videos: {e}"))?;
         let mut listed = Vec::new();
         for row in rows {
@@ -530,8 +610,18 @@ pub fn clear_source_with_resume(
     source: &str,
 ) -> Result<(), String> {
     clear_source(conn, source)?;
-    store.clear(source);
+    clear_resume_for_removed_row(conn, store, source);
     save_resume_store(store)
+}
+
+fn clear_resume_for_removed_row(conn: &Connection, store: &mut ResumeStore, source: &str) {
+    store.clear(source);
+    // A migrated row can still have a plain-path resume point. Keep it if
+    // a separate history row still owns that path.
+    let path = crate::disk::path_in(source);
+    if path != source && !has_row(conn, path) {
+        store.clear(path);
+    }
 }
 
 /// Remove the selected in-progress history rows and their resume entries.
@@ -541,7 +631,7 @@ pub fn clear_in_progress_with_resume(
 ) -> Result<usize, String> {
     let sources = clear_in_progress(conn)?;
     for source in &sources {
-        store.clear(source);
+        clear_resume_for_removed_row(conn, store, source);
     }
     save_resume_store(store)?;
     Ok(sources.len())
@@ -774,10 +864,23 @@ pub fn record_for_page_session(
     record: &HistoryRecord,
     session: Option<u64>,
 ) -> Result<HistoryEntry, String> {
-    if !store.progress_allowed_for(&record.source, session) {
+    record_for_page_source(conn, store, record, session, &record.source, false)
+}
+
+fn record_for_page_source(
+    conn: &Connection,
+    store: &ResumeStore,
+    record: &HistoryRecord,
+    session: Option<u64>,
+    source: &str,
+    legacy_ok: bool,
+) -> Result<HistoryEntry, String> {
+    if !store.progress_allowed_for(source, session) {
         return Err("The progress for this item was cleared.".into());
     }
-    self::record(conn, record)
+    let entry = record_on(conn, record, source, legacy_ok)?;
+    recent_hidden::note_played(conn, entry.id, store.session_id(source))?;
+    Ok(entry)
 }
 
 #[tauri::command]
@@ -786,6 +889,11 @@ pub fn history_record(
     session: Option<u64>,
     resume: tauri::State<'_, Mutex<ResumeStore>>,
 ) -> Result<HistoryEntry, String> {
+    if !crate::disk::may_save(&record.source, record.position, record.duration) {
+        return Err("The disk of this video is gone; its last position stays.".into());
+    }
+    let source = crate::disk::playing(&record.source);
+    let legacy_ok = crate::disk::legacy_allowed(&record.source);
     logged(
         "history_record",
         with_locked_resume_store(&resume, |store| {
@@ -793,7 +901,7 @@ pub fn history_record(
             // every process; the session generation and originating page
             // session reject old callbacks.
             let conn = open_default()?;
-            record_for_page_session(&conn, store, &record, session)
+            record_for_page_source(&conn, store, &record, session, &source, legacy_ok)
         }),
     )
 }
@@ -823,7 +931,8 @@ pub fn history_search(query: String, limit: Option<i64>) -> Result<Vec<HistoryEn
 }
 
 #[tauri::command]
-pub fn history_resume(source: String, enabled: bool) -> Option<f64> {
+pub fn history_resume(source: String, enabled: bool, volume: Option<String>) -> Option<f64> {
+    let source = crate::disk::wanted(&source, volume.as_deref());
     match open_default() {
         Ok(conn) => resume_position(&conn, &source, enabled),
         Err(error) => {
@@ -861,7 +970,7 @@ pub fn history_clear(
     logged(
         "history_clear",
         (|| {
-            let active = playing_source(&app);
+            let active = playing_source(&app).map(|path| crate::disk::playing(&path));
             with_locked_resume_store(&state, |store| {
                 let conn = open_default()?;
                 clear_all_with_resume_active(&conn, store, active.as_deref())
@@ -873,8 +982,14 @@ pub fn history_clear(
 #[tauri::command]
 pub fn history_clear_one(
     source: String,
+    volume: Option<String>,
     state: tauri::State<'_, Mutex<ResumeStore>>,
 ) -> Result<(), String> {
+    // Without a disk it is the file that plays now ("Start over").
+    let source = match &volume {
+        Some(volume) => crate::disk::source_on(&source, Some(volume)),
+        None => crate::disk::playing(&source),
+    };
     logged(
         "history_clear_one",
         (|| {
@@ -883,6 +998,18 @@ pub fn history_clear_one(
                 clear_source_with_resume(&conn, store, &source)
             })
         })(),
+    )
+}
+
+#[tauri::command]
+pub fn history_remove_recent(
+    id: i64,
+    state: tauri::State<'_, Mutex<ResumeStore>>,
+) -> Result<(), String> {
+    logged(
+        "history_remove_recent",
+        // The lock keeps a progress write of another window out of this step.
+        with_locked_resume_store(&state, |store| remove_recent(&open_default()?, store, id)),
     )
 }
 
@@ -1096,6 +1223,17 @@ pub fn library_upsert(
     size: u64,
     file_time: i64,
 ) -> Result<i64, String> {
+    // One file has one row. A folder tracked again in another spelling
+    // (`c:\films`) gives the row its new path instead of a second row that
+    // has lost the match.
+    let key = source_key(path);
+    conn.execute(
+        "UPDATE library SET path = ?1
+         WHERE id = (SELECT id FROM library WHERE source_key = ?2 LIMIT 1)
+           AND NOT EXISTS (SELECT 1 FROM library WHERE path = ?1)",
+        params![path, key],
+    )
+    .map_err(|error| format!("Could not write the library: {error}"))?;
     // `unchanged` is true only for a matched row describing the very same
     // file contents (size and write time both equal).
     // `source_key` is the Rust `source_key` normalisation — the exact key
@@ -1135,7 +1273,7 @@ pub fn library_upsert(
              file_time = excluded.file_time",
         params![
             path,
-            source_key(path),
+            key,
             title,
             kind,
             year,
@@ -1145,10 +1283,31 @@ pub fn library_upsert(
         ],
     )
     .map_err(|error| format!("Could not write the library: {error}"))?;
+    restore_saved_match(conn, path, &key)?;
     let id: i64 = conn
         .query_row("SELECT id FROM library WHERE path = ?1", [path], |row| row.get(0))
         .map_err(|error| format!("Could not read the library row back: {error}"))?;
     Ok(id)
+}
+
+/// Give a row the match it had before its folder was untracked, under the rule
+/// of `library_upsert`: only while size and file time are the same. The saved
+/// copy is used up either way.
+fn restore_saved_match(conn: &Connection, path: &str, key: &str) -> Result<(), String> {
+    let text = |error: rusqlite::Error| format!("Could not restore the match: {error}");
+    conn.execute(
+        "UPDATE library SET title = saved.title, kind = saved.kind, year = saved.year,
+             tmdb_id = saved.tmdb_id, poster = saved.poster,
+             tmdb_fetched_at = saved.tmdb_fetched_at
+         FROM library_saved_match AS saved
+         WHERE library.path = ?1 AND saved.source_key = ?2 AND library.tmdb_id IS NULL
+           AND library.size = saved.size AND library.file_time = saved.file_time",
+        params![path, key],
+    )
+    .map_err(text)?;
+    conn.execute("DELETE FROM library_saved_match WHERE source_key = ?1", params![key])
+        .map_err(text)?;
+    Ok(())
 }
 
 /// The TMDB cache limit of the terms of use: a match older than this is asked
@@ -1382,12 +1541,60 @@ pub struct LibraryScanFile {
 /// stale scan writes nothing at all, so it can neither re-insert rows for
 /// a removed source nor prune rows a newer scan inserted; the caller
 /// retries with a fresh epoch, revision and source list.
+#[cfg(test)]
 pub fn library_commit_scan(
     conn: &Connection,
     epoch: i64,
     source_revision: i64,
     files: &[LibraryScanFile],
     complete: bool,
+) -> Result<Option<usize>, String> {
+    commit_scan(conn, epoch, source_revision, files, |c, keep| {
+        if complete { library_prune_inner(c, keep) } else { Ok(0) }
+    })
+}
+
+/// `library_commit_scan` for a scan of several folders, where some may not have
+/// been readable. `read` holds the folders that were read to the end, `unread`
+/// the others. A missing file leaves the table only when a folder in `read`
+/// holds it and none in `unread` does, so an unplugged drive keeps its rows and
+/// the other folders stay up to date. `None` instead of the two lists prunes
+/// nothing: the folders changed during the scan.
+pub fn library_commit_folder_scan(
+    conn: &Connection,
+    epoch: i64,
+    source_revision: i64,
+    files: &[LibraryScanFile],
+    folders: Option<(&[String], &[String])>,
+) -> Result<Option<usize>, String> {
+    commit_scan(conn, epoch, source_revision, files, |c, keep| {
+        let Some((read, unread)) = folders else {
+            return Ok(0);
+        };
+        // First, so that rows of a folder untracked meanwhile keep their match.
+        let untracked = library_prune_uncovered_inner(c, &[read, unread].concat())?;
+        let (read, unread) = (folder_roots(read), folder_roots(unread));
+        let gone: Vec<i64> = library_paths_by_id(c)?
+            .into_iter()
+            .filter(|(_, path)| {
+                !keep.contains(path) && covered_by(path, &read) && !covered_by(path, &unread)
+            })
+            .map(|(id, _)| id)
+            .collect();
+        for id in &gone {
+            c.execute("DELETE FROM library WHERE id = ?1", params![id])
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(untracked + gone.len())
+    })
+}
+
+fn commit_scan(
+    conn: &Connection,
+    epoch: i64,
+    source_revision: i64,
+    files: &[LibraryScanFile],
+    prune: impl FnOnce(&Connection, &std::collections::HashSet<String>) -> Result<usize, String>,
 ) -> Result<Option<usize>, String> {
     with_immediate_transaction(conn, |c| {
         if meta_value(c, LIBRARY_SOURCE_REVISION_KEY)? != source_revision
@@ -1410,11 +1617,7 @@ pub fn library_commit_scan(
             )?;
             keep.insert(file.path.clone());
         }
-        let removed = if complete {
-            library_prune_inner(c, &keep)?
-        } else {
-            0
-        };
+        let removed = prune(c, &keep)?;
         meta_set(c, LIBRARY_SCAN_COMMITTED_KEY, epoch)?;
         Ok(Some(removed))
     })
@@ -1502,6 +1705,44 @@ pub fn library_rows(
     Ok((rows.flatten().collect(), total))
 }
 
+/// `library_rows`, with the watched state of the disk each file is tracked on.
+/// `disk_of` names it; without a name the disk played last counts.
+pub fn library_rows_on(
+    conn: &Connection,
+    query: &str,
+    sort: &str,
+    limit: i64,
+    offset: i64,
+    disk_of: impl Fn(&str) -> Option<String>,
+) -> Result<(Vec<LibraryRow>, i64), String> {
+    let (mut rows, total) = library_rows(conn, query, sort, limit, offset)?;
+    for row in &mut rows {
+        let point = match disk_of(&row.path) {
+            Some(disk) => {
+                get_by_key(conn, &source_key(&crate::disk::source_on(&row.path, Some(&disk))))
+                    .map(|entry| (entry.position, entry.duration))
+            }
+            None => {
+                let (from, to) = crate::disk::key_range(&row.path);
+                conn.query_row(
+                    "SELECT position, duration FROM history
+                     WHERE source_key = ?1 OR (source_key >= ?2 AND source_key < ?3)
+                     ORDER BY updated DESC LIMIT 1",
+                    params![source_key(&row.path), from, to],
+                    |found| Ok((found.get(0)?, found.get(1)?)),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?
+            }
+        };
+        // Else the row of the plain path, from an older version, stands.
+        if let Some((position, duration)) = point {
+            (row.watched, row.progress) = watch_state(Some(position), Some(duration));
+        }
+    }
+    Ok((rows, total))
+}
+
 /// Normalise a Windows path for component-wise comparison: forward
 /// slashes become backslashes, trailing separators go, case folds.
 fn normalized_windows_path(path: &str) -> String {
@@ -1516,7 +1757,8 @@ fn normalized_windows_path(path: &str) -> String {
 /// (`D:\Films\Series\…` under `D:\Films`), compared by whole path
 /// components so `D:\Films2` never counts as covered by `D:\Films`. With
 /// no sources left every row goes. Only library rows are deleted; media
-/// files, subtitles and playback history are untouched.
+/// files, subtitles and playback history are untouched. A match is kept in
+/// `library_saved_match` for when the folder is tracked again.
 pub fn library_prune_uncovered(conn: &Connection, sources: &[String]) -> Result<usize, String> {
     with_immediate_transaction(conn, |c| library_prune_uncovered_inner(c, sources))
 }
@@ -1525,37 +1767,75 @@ pub fn library_prune_uncovered(conn: &Connection, sources: &[String]) -> Result<
 /// write lock inside a larger transaction (a scan commit, a source
 /// removal). The row scan and the deletes are one unit to every other
 /// process.
+pub(crate) fn folder_roots(sources: &[String]) -> Vec<String> {
+    sources
+        .iter()
+        .map(|source| normalized_windows_path(source))
+        .filter(|source| !source.is_empty())
+        .collect()
+}
+
+pub(crate) fn covered_by(path: &str, roots: &[String]) -> bool {
+    let candidate = normalized_windows_path(path);
+    roots.iter().any(|root| {
+        candidate == *root
+            || candidate
+                .strip_prefix(root.as_str())
+                .is_some_and(|rest| rest.starts_with('\\'))
+    })
+}
+
+fn library_paths_by_id(conn: &Connection) -> Result<Vec<(i64, String)>, String> {
+    let mut statement = conn
+        .prepare("SELECT id, path FROM library")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|error| error.to_string())?;
+    rows.collect::<Result<_, _>>().map_err(|error| error.to_string())
+}
+
+/// Whether a folder still looks like the one the library has entries for: it has
+/// none, or at least one of its files is there with the same path and size. For
+/// folders tracked before 0.8.2, whose disk was never recorded.
+pub fn library_recognises<'a>(
+    conn: &Connection,
+    source: &str,
+    files: impl Iterator<Item = (&'a str, u64)>,
+) -> Result<bool, String> {
+    let roots = folder_roots(&[source.to_string()]);
+    let mut statement = conn
+        .prepare("SELECT path, size FROM library")
+        .map_err(|error| error.to_string())?;
+    let known: std::collections::HashSet<(String, i64)> = statement
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))
+        .map_err(|error| error.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|(path, _)| covered_by(path, &roots))
+        .map(|(path, size)| (source_key(&path), size))
+        .collect();
+    Ok(known.is_empty()
+        || files.into_iter().any(|(path, size)| known.contains(&(source_key(path), size as i64))))
+}
+
 fn library_prune_uncovered_inner(
     conn: &Connection,
     sources: &[String],
 ) -> Result<usize, String> {
-    let roots: Vec<String> = sources
-        .iter()
-        .map(|source| normalized_windows_path(source))
-        .filter(|source| !source.is_empty())
-        .collect();
-    let mut gone: Vec<i64> = Vec::new();
-    {
-        let mut statement = conn
-            .prepare("SELECT id, path FROM library")
-            .map_err(|error| error.to_string())?;
-        let rows = statement
-            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
-            .map_err(|error| error.to_string())?;
-        for row in rows.flatten() {
-            let candidate = normalized_windows_path(&row.1);
-            let covered = roots.iter().any(|root| {
-                candidate == *root
-                    || candidate
-                        .strip_prefix(root.as_str())
-                        .is_some_and(|rest| rest.starts_with('\\'))
-            });
-            if !covered {
-                gone.push(row.0);
-            }
-        }
-    }
-    for id in &gone {
+    let roots = folder_roots(sources);
+    let mut gone = library_paths_by_id(conn)?;
+    gone.retain(|(_, path)| !covered_by(path, &roots));
+    for (id, path) in &gone {
+        conn.execute(
+            "INSERT OR REPLACE INTO library_saved_match
+                 (source_key, title, kind, year, tmdb_id, poster, size, file_time, tmdb_fetched_at)
+             SELECT ?2, title, kind, year, tmdb_id, poster, size, file_time, tmdb_fetched_at
+             FROM library WHERE id = ?1 AND tmdb_id IS NOT NULL",
+            params![id, source_key(path)],
+        )
+        .map_err(|error| format!("Could not keep the match: {error}"))?;
         conn.execute("DELETE FROM library WHERE id = ?1", params![id])
             .map_err(|error| error.to_string())?;
     }
@@ -1565,6 +1845,7 @@ fn library_prune_uncovered_inner(
 /// G4.2 (inner form): delete rows outside `keep`. Scan commits call this
 /// inside their own immediate transaction; the standalone `library_prune`
 /// below goes through the freshness-checked prune instead.
+#[cfg(test)]
 fn library_prune_inner(
     conn: &Connection,
     keep: &std::collections::HashSet<String>,
@@ -2275,6 +2556,29 @@ mod tests {
         assert_eq!(cold.point_for(a), Some(27.0));
         assert_eq!(cold.point_for(b), Some(22.0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_recent_removes_the_old_resume_point_of_a_migrated_row() {
+        let (conn, dir) = temp_conn();
+        let path = r"C:\Media\A.mkv";
+        let disk = crate::disk::source_on(path, Some("0000000a"));
+        let other = crate::disk::source_on(path, Some("0000000b"));
+        let old = record(&conn, &rec(path, "A", 30.0, 100.0)).unwrap();
+        let migrated = record_on(&conn, &rec(path, "A", 45.0, 100.0), &disk, true).unwrap();
+        assert_eq!(old.id, migrated.id);
+        assert!(!has_row(&conn, path));
+        let resume_path = dir.join("resume.json");
+        resume_seed(&resume_path, &[(path, 30.0), (&disk, 45.0), (&other, 60.0)]);
+        let mut store = ResumeStore::load(resume_path.clone());
+
+        assert_eq!(clear_in_progress_with_resume(&conn, &mut store).unwrap(), 1);
+        let reloaded = ResumeStore::load(resume_path);
+        assert_eq!(reloaded.entry(path), None, "legacy resume must not revive the cleared position");
+        assert_eq!(reloaded.entry(&disk), None);
+        assert_eq!(reloaded.point_for(&other), Some(60.0));
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

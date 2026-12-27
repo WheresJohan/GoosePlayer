@@ -20,7 +20,10 @@
   import { api } from "./lib/api";
   import { listen } from "@tauri-apps/api/event";
   import { tapZone, wheelStep, wheelTarget } from "./lib/gestures";
+  import { trapFocus } from "./lib/a11y";
   import { HoldState, type HoldSource } from "./lib/hold";
+  import { openContextMenu } from "./lib/contextMenu.svelte";
+  import { recentMenu } from "./lib/itemMenus";
 
   import StartScreen from "./components/StartScreen.svelte";
   import TopBar from "./components/TopBar.svelte";
@@ -49,6 +52,7 @@
   import ResizeHandles from "./components/ResizeHandles.svelte";
   import YouTubeBar from "./components/YouTubeBar.svelte";
   import OutsideLinkBar from "./components/OutsideLinkBar.svelte";
+  import ContextMenu from "./components/ContextMenu.svelte";
 
   let hideTimer: ReturnType<typeof setTimeout> | null = null;
   let clickTimer: ReturnType<typeof setTimeout> | null = null;
@@ -69,21 +73,26 @@
   // when there is no point yet) and cached there by file identity.
   let recentThumbs = $state<Record<string, string>>({});
   const recentThumbRequested = new Set<string>();
+  // One path can be listed once for each disk it was played from.
+  const tileId = (entry: { source: string; volume?: string }) =>
+    entry.volume ? `${entry.source}|${entry.volume}` : entry.source;
   $effect(() => {
     for (const entry of player.history) {
       if (entry.kind === "url" || entry.source.includes("://")) continue;
-      if (recentThumbRequested.has(entry.source)) continue;
-      recentThumbRequested.add(entry.source);
+      const id = tileId(entry);
+      if (recentThumbRequested.has(id)) continue;
+      recentThumbRequested.add(id);
       const at =
         entry.duration > 0
           ? entry.position > 0
             ? Math.min(entry.position, entry.duration * 0.9)
             : entry.duration * 0.1
           : entry.position;
-      void api
-        .thumbAt(entry.source, at)
+      void player
+        .onSameDisk(entry.source, entry.volume)
+        .then((same) => (same ? api.thumbAt(entry.source, at) : ""))
         .then((url) => {
-          if (url) recentThumbs = { ...recentThumbs, [entry.source]: url };
+          if (url) recentThumbs = { ...recentThumbs, [id]: url };
         })
         .catch(() => undefined);
     }
@@ -91,12 +100,12 @@
 
   const startItems = $derived(
     player.history.map((entry) => ({
-      id: entry.source,
+      id: tileId(entry),
       title: entry.title || entry.source,
       progress: entry.duration > 0 ? Math.min(1, Math.max(0, entry.position / entry.duration)) : 0,
       positionLabel: entry.duration > 0 ? `${formatTime(entry.position)} of ${formatTime(entry.duration)}` : "",
       sublabel: entry.kind === "url" ? "Link" : "File",
-      backdrop: recentThumbs[entry.source] ?? "",
+      backdrop: recentThumbs[tileId(entry)] ?? "",
     })),
   );
 
@@ -493,6 +502,29 @@
     }
   }
 
+  function resumeRecent(id: string) {
+    // Tiles come from the history DB, so resume from there; openPath's
+    // Phase 1 resume.json fallback stays for every other entry point.
+    const entry = player.history.find((item) => tileId(item) === id);
+    void player.openAt(entry?.source ?? id, entry?.position ?? null, entry?.volume);
+  }
+
+  function openRecentMenu(event: MouseEvent, id: string) {
+    const entry = player.history.find((item) => tileId(item) === id);
+    if (!entry) return;
+    openContextMenu(
+      event,
+      entry.title || entry.source,
+      recentMenu(entry, event.currentTarget as Element, () => resumeRecent(id)),
+    );
+  }
+
+  // The web view's own menu (Refresh, Save as, Print) is not the player's.
+  // Text fields keep it for cut, copy and paste.
+  function onContextMenu(event: MouseEvent) {
+    if (!isTypingTarget(event.target)) event.preventDefault();
+  }
+
   onMount(() => {
     void player.boot();
     const wheelHandler = (event: WheelEvent) => onWheel(event);
@@ -507,6 +539,10 @@
     let unlistenYoutubeHistory: (() => void) | undefined = undefined;
     void listen<string>("goose:sleep-fired", (event) => {
       player.sleep = fireTimer(player.sleep);
+      if (event.payload === "shutdown") {
+        player.notifyShutdown();
+        return;
+      }
       notify(event.payload === "pause" ? "Sleep timer: playback paused" : "Sleep timer finished", { ms: 3000 });
     }).then((off) => {
       unlistenSleep = off;
@@ -557,7 +593,7 @@
   });
 </script>
 
-<svelte:window onkeydown={onKeyDown} onkeyup={onKeyUp} onmousemove={poke} onpointerdown={poke} onmousedown={poke} onblur={endHold} onpointerup={onWindowPointerUp} onpointercancel={onPointerCancel} />
+<svelte:window oncontextmenu={onContextMenu} onkeydown={onKeyDown} onkeyup={onKeyUp} onmousemove={poke} onpointerdown={poke} onmousedown={poke} onblur={endHold} onpointerup={onWindowPointerUp} onpointercancel={onPointerCancel} />
 
 {#snippet toasts()}
   <Toasts strip={youtubeViewShown} />
@@ -582,12 +618,8 @@
   {#if !player.hasFile}
     <StartScreen
       items={startItems}
-      onresume={(id) => {
-        // Tiles come from the history DB, so resume from there; openPath's
-        // Phase 1 resume.json fallback stays for every other entry point.
-        const entry = player.history.find((item) => item.source === id);
-        void player.openAt(id, entry?.position ?? null);
-      }}
+      onresume={resumeRecent}
+      onitemmenu={openRecentMenu}
       onopenFile={() => void player.openFileDialog()}
       onopenFolders={() => openDialog("folders")}
       onopenLibrary={() => openDialog("library")}
@@ -649,6 +681,7 @@
         subtitleActive={player.selectedSubtitle !== null}
         hasNext={player.hasNext}
         visible={ui.controlsVisible || ui.dockHovered || ui.pinned}
+        dockTheme={player.settings.dockTheme}
         dockPosition={player.settings.dockPosition}
         dockOpacity={player.settings.dockOpacity}
         dockScale={player.settings.dockSize}
@@ -661,6 +694,7 @@
         onTime={() => openDialog("goTo")}
         onVolume={() => openPopover("volume")}
         onSubtitles={() => openPopover("subtitles")}
+        onQueue={() => openDialog("queue")}
         onSettings={() => openPopover("settings")}
         onFullscreen={() => void player.toggleFullscreen()}
         onHover={onDockHover}
@@ -718,9 +752,9 @@
     <div class="sheet-scrim" role="presentation" onmousedown={(event) => { if (event.target === event.currentTarget) closeDialog(); }}>
       <div class="sheet" role="dialog" aria-label="Play history">
         <HistoryPanel
-          onresume={(source, position) => {
+          onresume={(source, position, volume) => {
             closeDialog();
-            void player.openAt(source, position);
+            void player.openAt(source, position, volume);
           }}
           onclose={closeDialog}
         />
@@ -728,7 +762,7 @@
     </div>
   {:else if ui.dialog === "queue"}
     <div class="sheet-scrim" role="presentation" onmousedown={(event) => { if (event.target === event.currentTarget) closeDialog(); }}>
-      <div class="sheet" role="dialog" aria-label="Play queue">
+      <div class="sheet" role="dialog" aria-modal="true" aria-label="Play queue" use:trapFocus>
         <QueuePanel onclose={closeDialog} />
       </div>
     </div>
@@ -741,6 +775,7 @@
   {/if}
 
   <OcrOverlay />
+  <ContextMenu />
 
   <QuickSettingsDrawer
     open={ui.drawer}

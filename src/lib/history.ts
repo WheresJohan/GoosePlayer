@@ -15,6 +15,8 @@ export interface HistoryEntry {
   position: number;
   duration: number;
   updated: number;
+  /** The disk the file was on; empty when it is not known. */
+  volume?: string;
 }
 
 export interface HistoryRecord {
@@ -62,10 +64,17 @@ export const historyApi = {
     invoke<HistoryEntry[]>("history_in_progress", { limit }),
   search: (query: string, limit = 50) =>
     invoke<HistoryEntry[]>("history_search", { query, limit }),
-  resume: (source: string, enabled: boolean) =>
-    invoke<number | null>("history_resume", { source, enabled }),
+  /** Without `volume`: for the disk that is at the path now. */
+  resume: (source: string, enabled: boolean, volume?: string) =>
+    invoke<number | null>(
+      "history_resume",
+      volume === undefined ? { source, enabled } : { source, enabled, volume },
+    ),
   clear: () => invoke<void>("history_clear"),
-  clearOne: (source: string) => invoke<void>("history_clear_one", { source }),
+  clearOne: (source: string, volume?: string) =>
+    invoke<void>("history_clear_one", volume === undefined ? { source } : { source, volume }),
+  /** Hides one entry from Recent; its resume point and library state stay. */
+  removeRecent: (id: number) => invoke<void>("history_remove_recent", { id }),
   clearInProgress: () => invoke<number>("history_clear_in_progress"),
 };
 

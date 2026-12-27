@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-library-track-folder"
+description = "Enables the library_track_folder command without any pre-configured scope."
+commands.allow = ["library_track_folder"]
+
+[[permission]]
+identifier = "deny-library-track-folder"
+description = "Denies the library_track_folder command without any pre-configured scope."
+commands.deny = ["library_track_folder"]

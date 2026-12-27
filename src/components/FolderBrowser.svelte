@@ -5,19 +5,27 @@
   import { player } from "../lib/player.svelte";
   import { closeDialog, notify, openDialog, ui } from "../lib/state.svelte";
   import { api, type BrowseEntry, type BrowseListing, type Place } from "../lib/api";
-  import { crumbs, formatSize, formatWhen, rowLabel } from "../lib/browse";
+  import { fromKeyboard, openContextMenu } from "../lib/contextMenu.svelte";
+  import { browseMenu } from "../lib/itemMenus";
+  import { crumbs, folderHolding, formatSize, formatWhen, kindLabel, rowLabel, samePath } from "../lib/browse";
 
   // G3: the folder browser. The side list holds the drives, the owner's
   // shares, the media servers and the library; the right side holds one
   // folder's folders, media files and playlists.
+  type Step = "go" | "back" | "forward";
   let listing = $state<BrowseListing | null>(null);
   let places = $state<Place[]>([]);
   let recent = $state<string[]>([]);
-  let error = $state("");
+  // A folder that would not open. The list stays where it was, so the way out
+  // is still there; "Try again" repeats the same step.
+  let failed = $state<{ path: string | null; step: Step; message: string } | null>(null);
   let busy = $state(false);
   let focusIndex = $state(-1);
-  let back = $state<string[]>([]);
-  let forward = $state<string[]>([]);
+  // `null` is "This PC", the drive list.
+  let back = $state<(string | null)[]>([]);
+  let forward = $state<(string | null)[]>([]);
+  // The folders the library tracks.
+  let sources = $state<string[]>([]);
   let listEl = $state<HTMLDivElement | null>(null);
   let jump = $state("");
   let addOpen = $state(false);
@@ -36,7 +44,17 @@
   let serverStack = $state<{ id: string; title: string }[]>([]);
   let serverTotal = $state(0);
 
-  const rows = $derived(listing?.entries ?? []);
+  const here = $derived(listing && !listing.drives ? listing.path : null);
+  const rows = $derived<BrowseEntry[]>(
+    listing?.drives
+      ? places
+          .filter((place) => place.kind === "drive")
+          .map((place) => ({ name: place.label, path: place.path, kind: "drive", size: 0, modified: 0 }))
+      : (listing?.entries ?? []),
+  );
+  const rowCount = $derived(serverMode ? serverRows.length : rows.length);
+  // The tracked folder that already covers the open one, if any.
+  const trackedBy = $derived(here === null ? undefined : folderHolding(here, sources));
   const parts = $derived(listing?.drives ? [] : crumbs(listing?.path ?? ""));
 
   let pathEl = $state<HTMLDivElement | null>(null);
@@ -47,66 +65,94 @@
   });
 
   onMount(() => {
-    void open(null, false, true);
+    const start = ui.folderStart;
+    ui.folderStart = null;
+    void open(start);
     void api.browseRecent().then((list) => (recent = list)).catch(() => undefined);
+    void api.librarySources().then((list) => (sources = list ?? [])).catch(() => undefined);
   });
 
-  async function open(path: string | null, keepFocus = false, first = false) {
-    if (busy) return;
+  // The newest request wins: a share that takes long to answer must not lock
+  // the browser, or replace the folder the owner went to meanwhile.
+  let request = 0;
+
+  async function open(path: string | null, step: Step = "go") {
+    const mine = ++request;
     busy = true;
-    error = "";
+    failed = null;
     try {
       const answer = await api.browseList(path);
+      if (mine !== request) return;
+      const first = !listing;
+      const left = here;
+      const now = answer.drives ? null : answer.path;
+      if (step === "back") {
+        back = back.slice(0, -1);
+        forward = [left, ...forward];
+      } else if (step === "forward") {
+        forward = forward.slice(1);
+        back = [...back, left];
+      } else if (!first && left !== now) {
+        back = [...back, left];
+        forward = [];
+      }
       listing = answer;
       places = answer.places;
-      focusIndex = answer.entries.length ? 0 : -1;
-      if (!keepFocus) {
-        // Focus the list, not the button that opened it.
-        void tick().then(() => listEl?.focus());
-      } else if (first) {
-        focusIndex = -1;
-      }
+      serverMode = null;
+      serverError = "";
+      // Going up lands on the folder just left.
+      const from = left === null ? -1 : rows.findIndex((row) => samePath(row.path, left));
+      focusIndex = rows.length ? Math.max(0, from) : -1;
+      // Focus the list, not the button that opened it.
+      await tick();
+      listEl?.focus({ preventScroll: true });
+      showFocused();
     } catch (problem) {
-      error = String(problem);
+      if (mine !== request) return;
+      failed = { path, step, message: String(problem) };
+      // Nothing is shown yet: the drive list gives a place to go on from.
+      if (!listing && path !== null) {
+        const drives = await api.browseList(null).catch(() => null);
+        if (drives && mine === request) {
+          listing = drives;
+          places = drives.places;
+        }
+      }
     } finally {
-      busy = false;
+      if (mine === request) busy = false;
     }
-  }
-
-  function go(path: string | null) {
-    if (listing && !listing.drives && listing.path) {
-      back = [...back, listing.path];
-    }
-    forward = [];
-    void open(path);
   }
 
   function goUp() {
-    if (!listing) return;
-    if (listing.drives) return;
-    if (!listing.path) return;
-    if (!listing.parent) {
-      // A drive root's parent is the drive list.
-      go(null);
-      return;
-    }
-    go(listing.parent);
+    // A drive root's parent is the drive list.
+    if (here !== null) void open(listing?.parent ?? null);
   }
 
   function goBack() {
-    const last = back[back.length - 1];
-    if (!last) return;
-    back = back.slice(0, -1);
-    if (listing && !listing.drives) forward = [listing.path, ...forward];
-    void open(last);
+    if (back.length) void open(back[back.length - 1], "back");
   }
 
   function goForward() {
-    const next = forward[0];
-    if (!next) return;
-    forward = forward.slice(1);
-    if (listing && !listing.drives) back = [...back, listing.path];
-    void open(next);
+    if (forward.length) void open(forward[0], "forward");
+  }
+
+  async function track() {
+    if (here === null) return;
+    try {
+      sources = await api.libraryTrackFolder(here);
+      notify("Folder added to the library", { tone: "ok" });
+    } catch (problem) {
+      notify(String(problem), { tone: "warn" });
+    }
+  }
+
+  async function untrack(path: string) {
+    try {
+      sources = await api.libraryRemoveSource(path);
+      notify("Folder untracked. Its files are still on disk.", { tone: "ok" });
+    } catch (problem) {
+      notify(String(problem), { tone: "warn" });
+    }
   }
 
   function placeClick(place: Place) {
@@ -119,25 +165,26 @@
       void openServer(place);
       return;
     }
-    serverMode = null;
     void open(place.path);
   }
 
   async function openServer(place: Place, objectId = "0", stack: { id: string; title: string }[] = []) {
+    const mine = ++request;
     busy = true;
     serverError = "";
+    failed = null;
     try {
       const answer = await api.dlnaBrowse(place.path, objectId, 0);
+      if (mine !== request) return;
       serverMode = { description: place.path, name: place.label };
       serverRows = answer.rows;
       serverTotal = answer.total;
       serverStack = stack;
       focusIndex = answer.rows.length ? 0 : -1;
-      error = "";
     } catch (problem) {
-      serverError = String(problem);
+      if (mine === request) serverError = String(problem);
     } finally {
-      busy = false;
+      if (mine === request) busy = false;
     }
   }
 
@@ -193,8 +240,8 @@
   }
 
   async function openRow(row: BrowseEntry) {
-    if (row.kind === "folder") {
-      go(row.path);
+    if (row.kind === "folder" || row.kind === "drive") {
+      void open(row.path);
       return;
     }
     try {
@@ -210,6 +257,34 @@
     }
   }
 
+  function rowMenu(event: MouseEvent, row: BrowseEntry, anchor?: Element | null) {
+    openContextMenu(event, row.name, browseMenu(row, () => void openRow(row)), anchor);
+  }
+
+  function serverRowMenu(event: MouseEvent, row: import("../lib/api").DlnaRow, anchor?: Element | null) {
+    const item = row.container
+      ? { label: "Open", run: () => enterServerRow(row) }
+      : { label: "Play", run: () => void playServerRow(row) };
+    openContextMenu(event, row.title, [[item]], anchor);
+  }
+
+  function folderMenu(event: MouseEvent, path: string, name: string) {
+    openContextMenu(event, name, browseMenu({ kind: "folder", path, name }, () => void open(path)));
+  }
+
+  // The arrow keys move a highlight, not the DOM focus: the menu key then
+  // reaches the list itself and means the highlighted row.
+  function listMenu(event: MouseEvent) {
+    if (event.target !== event.currentTarget || !fromKeyboard(event)) return;
+    const anchor = listEl?.querySelector(`[data-row="${focusIndex}"]`);
+    if (serverMode) {
+      const row = serverRows[focusIndex];
+      if (row) serverRowMenu(event, row, anchor);
+    } else if (rows[focusIndex]) {
+      rowMenu(event, rows[focusIndex], anchor);
+    }
+  }
+
   function clickRow(index: number) {
     focusIndex = index;
   }
@@ -219,12 +294,13 @@
     if (row) void openRow(row);
   }
 
-  function moveFocus(delta: number) {
-    if (!rows.length) return;
-    const next = Math.min(rows.length - 1, Math.max(0, focusIndex + delta));
-    focusIndex = next;
-    const target = listEl?.querySelector<HTMLElement>(`[data-row="${next}"]`);
-    target?.scrollIntoView({ block: "nearest" });
+  function showFocused() {
+    listEl?.querySelector<HTMLElement>(`[data-row="${focusIndex}"]`)?.scrollIntoView?.({ block: "nearest" });
+  }
+
+  function focusRow(index: number) {
+    focusIndex = Math.min(rowCount - 1, Math.max(0, index));
+    void tick().then(showFocused);
   }
 
   function onListKey(event: KeyboardEvent) {
@@ -247,10 +323,10 @@
     }
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      moveFocus(1);
+      focusRow(focusIndex + 1);
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      moveFocus(-1);
+      focusRow(focusIndex - 1);
     } else if (event.key === "Enter") {
       event.preventDefault();
       if (serverMode) {
@@ -265,20 +341,17 @@
       }
       const row = rows[focusIndex];
       if (row) void openRow(row);
-    } else if (event.key === "Alt+ArrowUp" || (event.altKey && event.key === "ArrowUp")) {
-      event.preventDefault();
-    } else if (event.key === "Backspace" && (serverMode ? !serverRows.length : !rows.length)) {
+    } else if (event.key === "Backspace" && !rowCount) {
       // G3.4: Backspace leaves an empty list only.
       event.preventDefault();
       if (serverMode) void serverUp();
       else goUp();
     } else if (event.key === "Home") {
       event.preventDefault();
-      focusIndex = (serverMode ? serverRows.length : rows.length) ? 0 : -1;
+      focusRow(0);
     } else if (event.key === "End") {
       event.preventDefault();
-      const total = serverMode ? serverRows.length : rows.length;
-      focusIndex = total ? total - 1 : -1;
+      focusRow(rowCount - 1);
     }
   }
 
@@ -334,9 +407,7 @@
     }
   }
 
-  function sizeOf(row: BrowseEntry) {
-    return row.kind === "folder" ? "" : formatSize(row.size);
-  }
+  const icons = { drive: "monitor", folder: "folder", playlist: "chapters", media: "play" };
 </script>
 
 <Modal title="Folders" wide closeOnScrim={false}>
@@ -346,7 +417,7 @@
         <div class="place-row">
           <button
             class="place"
-            class:active={listing && !listing.drives && listing.path === place.path}
+            class:active={!serverMode && here !== null && samePath(here, place.path)}
             onclick={() => placeClick(place)}
             title={place.path || place.label}
           >
@@ -363,6 +434,18 @@
           {/if}
         </div>
       {/each}
+      {#if sources.length}
+        <h4 class="recent-title">Library folders</h4>
+        {#each sources as source (source)}
+          <button
+            class="recent"
+            class:active={!serverMode && here !== null && samePath(here, source)}
+            title={source}
+            onclick={() => void open(source)}
+            oncontextmenu={(event) => folderMenu(event, source, source)}
+          >{source}</button>
+        {/each}
+      {/if}
       <div class="place-actions">
         <button class="btn small ghost" onclick={() => (addOpen = !addOpen)}>Add a share…</button>
         <button class="btn small ghost" onclick={() => (serverOpen = !serverOpen)}>Add a media server</button>
@@ -397,7 +480,7 @@
       {#if recent.length}
         <h4 class="recent-title">Recent folders</h4>
         {#each recent as folder (folder)}
-          <button class="recent" title={folder} onclick={() => void open(folder)}>{folder}</button>
+          <button class="recent" title={folder} onclick={() => void open(folder)} oncontextmenu={(event) => folderMenu(event, folder, folder)}>{folder}</button>
         {/each}
       {/if}
     </aside>
@@ -407,7 +490,7 @@
         <button
           class="tool"
           onclick={() => (serverMode ? void serverUp() : goUp())}
-          disabled={serverMode ? !serverStack.length : !listing || listing.drives}
+          disabled={serverMode ? !serverStack.length : here === null}
           title="Up (Alt+Up)"
           aria-label="Up"
         >
@@ -419,6 +502,23 @@
         <button class="tool" onclick={goForward} disabled={!forward.length || !!serverMode} title="Forward" aria-label="Forward">
           →
         </button>
+        <span class="working" class:on={busy} role="status">{busy ? "Working…" : ""}</span>
+        <input
+          class="jump"
+          bind:value={jump}
+          placeholder="Go to a folder…"
+          aria-label="Go to a folder"
+          onkeydown={(event) => {
+            if (event.key === "Enter" && jump.trim()) {
+              event.preventDefault();
+              // File Explorer's "Copy as path" puts quotes around the path.
+              void open(jump.trim().replace(/^"|"$/g, ""));
+            }
+          }}
+        />
+      </div>
+
+      <div class="tools where">
         <div class="path" bind:this={pathEl} title={serverMode ? serverMode.description : listing?.path ?? ""}>
           {#if serverMode}
             <button class="crumb" onclick={serverRoot}>{serverMode.name}</button>
@@ -428,30 +528,37 @@
           {:else if listing?.drives}
             <span class="crumb current">This PC</span>
           {:else}
-            <button class="crumb" onclick={() => go(null)}>This PC</button>
+            <button class="crumb" onclick={() => void open(null)}>This PC</button>
             {#each parts as part (part.path)}
-              <button class="crumb" onclick={() => void open(part.path)}>{part.label}</button>
+              <button
+                class="crumb"
+                class:current={part === parts[parts.length - 1]}
+                aria-current={part === parts[parts.length - 1] ? "location" : undefined}
+                onclick={() => void open(part.path)}
+              >{part.label}</button>
             {/each}
           {/if}
         </div>
-        <span class="working" class:on={busy}>Working…</span>
-        <input
-          class="jump"
-          bind:value={jump}
-          placeholder="Go to a folder…"
-          aria-label="Go to a folder"
-          onkeydown={(event) => {
-            if (event.key === "Enter" && jump.trim()) {
-              event.preventDefault();
-              serverMode = null;
-              void open(jump.trim());
-            }
-          }}
-        />
+        {#if !serverMode && here !== null}
+          {#if !trackedBy}
+            <button class="btn small" onclick={() => void track()}>Add to library</button>
+          {:else if samePath(trackedBy, here)}
+            <button
+              class="btn small ghost"
+              title="Takes the folder out of the library. The files stay on disk, and your matches come back if you add it again."
+              onclick={() => void untrack(here)}
+            >Untrack folder</button>
+          {:else}
+            <span class="covered" title={`Part of ${trackedBy}`}>In the library</span>
+          {/if}
+        {/if}
       </div>
 
-      {#if error}
-        <div class="browse-error" role="alert">{error}</div>
+      {#if failed}
+        <div class="browse-error" role="alert">
+          <span>Could not open <strong>{failed.path ?? "This PC"}</strong>. {failed.message}</span>
+          <button class="btn small" onclick={() => failed && void open(failed.path, failed.step)}>Try again</button>
+        </div>
       {/if}
       {#if serverError}
         <div class="browse-error" role="alert">{serverError}</div>
@@ -464,6 +571,7 @@
         tabindex="0"
         bind:this={listEl}
         onkeydown={onListKey}
+        oncontextmenu={listMenu}
       >
         {#if serverMode}
           {#each serverRows as row, index (row.id)}
@@ -479,9 +587,10 @@
                 if (row.container) enterServerRow(row);
                 else void playServerRow(row);
               }}
+              oncontextmenu={(event) => serverRowMenu(event, row)}
               onfocus={() => (focusIndex = index)}
             >
-              <span class="glyph" aria-hidden="true">{row.container ? "▸" : "▶"}</span>
+              <span class="glyph {row.container ? "folder" : "media"}"><Icon name={row.container ? "folder" : "play"} size={15} /></span>
               <span class="name">{row.title}</span>
               <span class="kind">{row.container ? "" : "Media"}</span>
               <span class="size">{row.container ? "" : formatSize(row.size)}</span>
@@ -494,13 +603,6 @@
           {#if serverTotal > serverRows.length}
             <p class="more">and {serverTotal - serverRows.length} more; open a folder or ask again</p>
           {/if}
-        {:else if listing?.drives}
-          {#each places.filter((place) => place.kind === "drive") as drive (drive.path)}
-            <button class="row" role="option" aria-selected="false" onclick={() => void open(drive.path)}>
-              <span class="glyph" aria-hidden="true">▣</span>
-              <span class="name">{drive.label}</span>
-            </button>
-          {/each}
         {:else}
           {#each rows as row, index (row.path)}
             <button
@@ -512,17 +614,21 @@
               title={rowLabel(row)}
               onclick={() => clickRow(index)}
               ondblclick={() => dblClickRow(index)}
+              oncontextmenu={(event) => rowMenu(event, row)}
               onfocus={() => (focusIndex = index)}
             >
-              <span class="glyph" aria-hidden="true">{row.kind === "folder" ? "▸" : row.kind === "playlist" ? "☰" : "▶"}</span>
+              <span class="glyph {row.kind}"><Icon name={icons[row.kind]} size={15} /></span>
               <span class="name">{row.name}</span>
-              <span class="kind">{row.kind === "folder" ? "Folder" : row.kind === "playlist" ? "Playlist" : "Media"}</span>
-              <span class="size">{sizeOf(row)}</span>
+              <span class="kind">{kindLabel(row.kind)}</span>
+              <span class="size">{formatSize(row.size)}</span>
               <span class="when">{formatWhen(row.modified)}</span>
             </button>
           {/each}
-          {#if !rows.length && !busy}
-            <p class="empty-notice">This folder has no folders or media files.</p>
+          {#if listing && !rows.length && !busy}
+            <div class="empty-notice">
+              <p>{listing.drives ? "No drives were found." : "Nothing to play here. This folder has no folders or media files."}</p>
+              {#if here !== null}<button class="btn small" onclick={goUp}>Go up one folder</button>{/if}
+            </div>
           {/if}
           {#if listing && listing.more > 0}
             <p class="more">and {listing.more} more</p>
@@ -539,7 +645,7 @@
             {rows.length}{listing && listing.more ? ` of ${rows.length + listing.more}` : ""} shown
           {/if}
         </span>
-        <span class="keys">↑ ↓ move · Enter open · Alt+↑ up · Alt+← back · Backspace leaves an empty list</span>
+        <span class="keys">Double-click or Enter opens · ↑ ↓ move · Alt+↑ up · Alt+← back · Backspace leaves an empty list</span>
       </footer>
     </section>
   </div>
@@ -660,6 +766,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .recent.active,
   .recent:hover {
     background: rgba(var(--tint), 0.06);
   }
@@ -687,6 +794,20 @@
   }
   .tool:disabled {
     opacity: 0.35;
+  }
+  .tools .jump {
+    margin-left: auto;
+  }
+  .where {
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 4px 6px;
+    min-height: 38px;
+  }
+  .covered {
+    flex: none;
+    font-size: 11.5px;
+    opacity: 0.7;
   }
   .path {
     display: flex;
@@ -738,6 +859,11 @@
     font-size: 11.5px;
   }
   .browse-error {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    overflow-wrap: anywhere;
     border: 1px solid rgba(255, 138, 138, 0.6);
     background: rgba(80, 20, 20, 0.35);
     border-radius: 10px;
@@ -781,8 +907,15 @@
     white-space: nowrap;
   }
   .glyph {
-    opacity: 0.55;
-    font-size: 10px;
+    display: grid;
+    opacity: 0.6;
+  }
+  .glyph.folder {
+    color: var(--accent);
+    opacity: 1;
+  }
+  .empty-notice p {
+    margin: 0 0 8px;
   }
   .kind,
   .size,

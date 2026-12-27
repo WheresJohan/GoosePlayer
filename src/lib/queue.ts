@@ -62,7 +62,7 @@ export function nextName(queue: QueueState, automatic = true): string {
 export interface QueueEntryLike {
   name: string;
   path?: string;
-  kind?: "yt" | "url" | "file";
+  kind?: "yt" | "url" | "file" | "library" | `disk:${string}`;
 }
 
 /** The video id of a YouTube watch, Shorts, live or embed link, else null. */

@@ -1071,6 +1071,13 @@ impl ResumeStore {
             .and_then(|(_, entry)| resume_point(entry))
     }
 
+    /// The stored position and duration of a source, when there is a point.
+    pub fn entry(&self, path: &str) -> Option<(f64, f64)> {
+        let state = self.merged_view();
+        let entry = Self::entry_for(&state, &key_for(path))?;
+        resume_point(entry).map(|position| (position, entry.duration))
+    }
+
     /// Start a fresh playback session for this source (local file, URL or
     /// helper job). The stamp captures both clear scopes and a unique owner.
     pub fn begin_session(&mut self, path: &str) {
@@ -1108,6 +1115,26 @@ impl ResumeStore {
         self.session_started_sequence = state.sequence;
         self.sessions.insert(key.clone(), stamp);
         self.active_claim = Some((key, token, session_id));
+    }
+
+    /// This window's playback session for a source; 0 when it never played it.
+    pub fn session_id(&self, path: &str) -> u64 {
+        self.session_stamp(&key_for(path)).session_id
+    }
+
+    /// Every session that plays this source now, other windows included.
+    pub fn live_sessions(&self, path: &str) -> Vec<u64> {
+        let key = key_for(path);
+        let mut live = self
+            .disk_or_fallback()
+            .active_owners
+            .remove(&token_for(&key))
+            .unwrap_or_default();
+        let own = self.session_id(path);
+        if own != 0 && !live.contains(&own) {
+            live.push(own);
+        }
+        live
     }
 
     /// End this window's current playback session and release its claim.

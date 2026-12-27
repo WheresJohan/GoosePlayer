@@ -1,6 +1,7 @@
 export type ThemeMode = "system" | "dark" | "light";
 export type ResolvedTheme = "dark" | "light";
 export type RepeatMode = "off" | "one" | "all";
+export type DockTheme = "minimal" | "classic";
 export type AlwaysOnTop = "off" | "always" | "playing";
 
 export interface ToastAction {
@@ -65,6 +66,7 @@ export interface Settings {
   repeat: RepeatMode;
   screenshotDir: string;
   screenshotIncludeSubs: boolean;
+  dockTheme: DockTheme;
   dockPosition: "bottom" | "top";
   dockOpacity: number;
   dockSize: number;
@@ -111,8 +113,11 @@ export interface QueueItem {
   path: string;
   name: string;
   duration: number | null;
-  /** "yt" means a page link resolved by the link helper when it starts. */
-  kind?: "yt" | "url" | "file";
+  /** "yt" means a page link resolved by the link helper when it starts.
+   * "library" means a file started or queued from the Library: it plays only
+   * while its tracked folder is on the disk that was tracked. "disk:" and a
+   * name means a file that plays only from the disk it was queued from. */
+  kind?: "yt" | "url" | "file" | "library" | `disk:${string}`;
 }
 
 export interface OpenPlan {
@@ -223,6 +228,7 @@ export const DEFAULT_SETTINGS: Settings = {
   repeat: "off",
   screenshotDir: "",
   screenshotIncludeSubs: true,
+  dockTheme: "minimal",
   dockPosition: "bottom",
   dockOpacity: 1,
   dockSize: 1,

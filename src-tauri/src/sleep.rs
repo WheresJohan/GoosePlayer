@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult};
 use tauri_plugin_libmpv::MpvExt;
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -24,6 +25,44 @@ fn normalise(action: &str) -> String {
     match action {
         "pause" | "close" | "shutdown" => action.to_string(),
         _ => "nothing".to_string(),
+    }
+}
+
+/// Call from a worker thread without holding playback locks. The caller must
+/// recheck its timer or playback state after the user answers.
+pub(crate) fn confirm_shutdown(app: &AppHandle) -> bool {
+    if cfg!(test) || crate::guard::is_test_run() {
+        return false;
+    }
+    let Some(window) = app.get_window("main") else {
+        return false;
+    };
+    let answer = app
+        .dialog()
+        .message("Shut down the PC in 30 seconds? Save any open work first.")
+        .title("GoosePlayer")
+        .parent(&window)
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::YesNoCancel)
+        .blocking_show_with_result();
+    answer == MessageDialogResult::Yes
+}
+
+/// A superseded timer must neither shut down the PC nor mark its successor fired.
+fn shutdown_on_expiry(
+    generation: u64,
+    current: &AtomicU64,
+    ask: impl FnOnce() -> bool,
+    schedule: impl FnOnce() -> Result<(), String>,
+) -> Option<&'static str> {
+    let accepted = ask();
+    if current.load(Ordering::SeqCst) != generation {
+        return None;
+    }
+    if accepted && schedule().is_ok() {
+        Some("shutdown")
+    } else {
+        Some("nothing")
     }
 }
 
@@ -46,7 +85,8 @@ pub fn sleep_start(app: AppHandle, ends_at: i64, action: String) -> Result<(), S
         if GENERATION.load(Ordering::SeqCst) != generation {
             return;
         }
-        match action.as_str() {
+        let mut fired = action.as_str();
+        match fired {
             "pause" => {
                 let _ = app.mpv().command(
                     "set",
@@ -62,13 +102,24 @@ pub fn sleep_start(app: AppHandle, ends_at: i64, action: String) -> Result<(), S
                 }
             }
             "shutdown" => {
-                let _ = std::process::Command::new(crate::system32_exe("shutdown.exe"))
-                    .args(["/s", "/t", "30"])
-                    .spawn();
+                let Some(result) = shutdown_on_expiry(
+                    generation,
+                    &GENERATION,
+                    || confirm_shutdown(&app),
+                    #[cfg(not(test))]
+                    || crate::shutdown_pc(30),
+                    #[cfg(test)]
+                    || panic!("tests cannot schedule shutdown"),
+                ) else {
+                    return;
+                };
+                fired = result;
             }
             _ => {}
         }
-        let _ = app.emit_to("main", "goose:sleep-fired", action);
+        if GENERATION.load(Ordering::SeqCst) == generation {
+            let _ = app.emit_to("main", "goose:sleep-fired", fired);
+        }
     });
     Ok(())
 }
@@ -90,5 +141,33 @@ mod tests {
         assert_eq!(normalise("shutdown"), "shutdown");
         assert_eq!(normalise("rm -rf"), "nothing");
         assert_eq!(normalise(""), "nothing");
+    }
+
+    #[test]
+    fn only_an_accepted_and_scheduled_shutdown_offers_cancellation() {
+        let current = AtomicU64::new(1);
+        let refused = shutdown_on_expiry(1, &current, || false, || panic!("declined"));
+        assert_eq!(refused, Some("nothing"));
+        let failed = shutdown_on_expiry(1, &current, || true, || Err("failed".into()));
+        assert_eq!(failed, Some("nothing"));
+        let accepted = shutdown_on_expiry(1, &current, || true, || Ok(()));
+        assert_eq!(accepted, Some("shutdown"));
+    }
+
+    #[test]
+    fn replacing_or_cancelling_the_timer_while_asking_discards_the_reply() {
+        for answer in [false, true] {
+            let current = AtomicU64::new(1);
+            let result = shutdown_on_expiry(
+                1,
+                &current,
+                || {
+                    current.fetch_add(1, Ordering::SeqCst);
+                    answer
+                },
+                || panic!("superseded"),
+            );
+            assert_eq!(result, None);
+        }
     }
 }

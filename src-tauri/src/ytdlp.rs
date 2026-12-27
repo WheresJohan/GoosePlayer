@@ -16,17 +16,20 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use crate::paths;
 use crate::streams::{Chapter, Job, StreamFormat};
 
-/// H8.1: every load of the main engine raises this. A delayed live `audio-add`
-/// compares its token with the current one and skips when another file has
-/// been loaded in between.
-static LOAD_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+use crate::load_order::LOADS;
 
-pub fn note_load() -> u64 {
-    LOAD_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
+/// YouTube refuses (403) most addresses it hands out for the first seconds;
+/// yt-dlp names the moment in `available_at`. The engine plays a video whose
+/// audio address was refused without a sound, so a load waits for it. The cap
+/// keeps a wrong answer from holding a load back for long.
+const READY_WAIT_LIMIT: Duration = Duration::from_secs(30);
+
+fn ready_wait(ready_at: u64, now: u64) -> Duration {
+    Duration::from_secs(ready_at.saturating_sub(now)).min(READY_WAIT_LIMIT)
 }
 
-pub fn load_is_current(token: u64) -> bool {
-    LOAD_TOKEN.load(std::sync::atomic::Ordering::SeqCst) == token
+fn ready_at(format: &serde_json::Value) -> u64 {
+    format.get("available_at").and_then(|v| v.as_f64()).unwrap_or(0.0).ceil() as u64
 }
 
 pub const YTDLP_VERSION: &str = "2026.12.06";
@@ -975,7 +978,7 @@ pub fn parse_video(page_url: &str, value: &serde_json::Value) -> Result<JobPrevi
                 .get("language_preference")
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
-            Some((preference, abr, url.to_string(), headers(f)))
+            Some((preference, abr, url.to_string(), ready_at(f)))
         })
         .max_by(|a, b| {
             a.0.partial_cmp(&b.0)
@@ -1007,12 +1010,13 @@ pub fn parse_video(page_url: &str, value: &serde_json::Value) -> Result<JobPrevi
             .and_then(|v| v.as_str())
             .map(|codec| codec != "none")
             .unwrap_or(false);
-        let audio_url = if has_audio { None } else { audio.as_ref().map(|a| a.2.clone()) };
+        let audio = if has_audio { None } else { audio.as_ref() };
         formats.push(StreamFormat {
             height,
             video: url.to_string(),
-            audio: audio_url,
+            audio: audio.map(|a| a.2.clone()),
             headers: headers(format),
+            ready_at: ready_at(format).max(audio.map_or(0, |a| a.3)),
         });
     }
     if formats.is_empty() {
@@ -1239,39 +1243,61 @@ pub async fn yt_play(
     height: Option<u32>,
     start: Option<f64>,
     session: Option<u64>,
-) -> Result<(), String> {
+    attempt: u64,
+) -> Result<crate::completion::Outcome, String> {
     use tauri_plugin_libmpv::MpvExt;
+    use crate::completion::{Outcome, Status, publish};
+    let token = LOADS.note();
     let work = crate::streams::get(&job).ok_or("That video's links have expired; open it again.")?;
     // G5: a live job's audio is a second live manifest. It is added after the
     // video has started, never as a load option (see `play_args`).
-    let live_audio = if work.is_live {
-        crate::streams::choose(&work, height).and_then(|format| format.audio)
-    } else {
-        None
-    };
+    let chosen = crate::streams::choose(&work, height);
+    let ready_at = chosen.as_ref().map_or(0, |format| format.ready_at);
+    let live_audio = if work.is_live { chosen.and_then(|format| format.audio) } else { None };
     let args = play_args(&work, height, start)?;
-    // Helper-backed playback is a genuine new session for its page URL.
-    {
-        let state = app.state::<std::sync::Mutex<crate::resume::ResumeStore>>();
-        crate::engine::lock(&state).begin_session_for(&work.source, session);
+    // H8.1: this load owns the engine until another load raises the token.
+
+    let waiting = app.clone();
+    let current = tauri::async_runtime::spawn_blocking(move || {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let until = Instant::now() + ready_wait(ready_at, now);
+        if Instant::now() < until {
+            let Some(stop) = LOADS.commit(token, || crate::stop_playback(&waiting)) else {
+                return Ok::<_, String>(false);
+            };
+            stop?;
+        }
+        while LOADS.current(token) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(LOADS.current(token))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if !current {
+        return Ok(Outcome::Status(Status::Skipped));
     }
     tauri::async_runtime::spawn_blocking(move || {
-        app.mpv()
-            .command("loadfile", &args, "main")
-            .map_err(|e| e.to_string())?;
-        // H8.1: this load owns the engine until another load raises the token.
-        let token = note_load();
+        let Some(load) = LOADS.commit(token, || {
+            let state = app.state::<std::sync::Mutex<crate::resume::ResumeStore>>();
+            crate::disk::finish();
+            crate::engine::lock(&state).begin_session_for(&work.source, session);
+            crate::load_playback(&app, &args, token, session, attempt)
+        }) else { return Ok(Outcome::Status(Status::Skipped)) };
+        let owner = load?;
         if let Some(audio) = live_audio {
             std::thread::sleep(std::time::Duration::from_millis(3000));
-            if !load_is_current(token) {
+            if !LOADS.current(token) {
                 crate::paths::log("ytdlp: live audio skipped: another file was loaded");
-                return Ok(());
+                return Ok(Outcome::Status(Status::Skipped));
             }
             // The video must have started as well: a live load that is still
             // idle gets no audio track (the next load would own it).
             let mut started = false;
             for _ in 0..20 {
-                if !load_is_current(token) {
+                if !LOADS.current(token) {
                     break;
                 }
                 let position = app
@@ -1285,19 +1311,22 @@ pub async fn yt_play(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
-            if !started || !load_is_current(token) {
+            if !started || !LOADS.current(token) {
                 crate::paths::log(
                     "ytdlp: live audio skipped: the video is no longer the loaded file or has not started",
                 );
-                return Ok(());
+                return Ok(publish(token, owner));
             }
             let audio_arg = vec![serde_json::json!(audio), serde_json::json!("select")];
-            match app.mpv().command("audio-add", &audio_arg, "main") {
+            let Some(result) = LOADS.commit(token, || app.mpv().command("audio-add", &audio_arg, "main")) else {
+                return Ok(Outcome::Status(Status::Skipped));
+            };
+            match result {
                 Ok(_) => crate::paths::log("ytdlp: live stream audio track added after the video"),
                 Err(_) => crate::paths::log("ytdlp: live stream audio track was not added"),
             }
         }
-        Ok(())
+        Ok(publish(token, owner))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1415,11 +1444,11 @@ mod tests {
 
     #[test]
     fn a_new_load_invalidates_a_delayed_live_audio_add() {
-        let token = note_load();
-        assert!(load_is_current(token));
-        let next = note_load();
-        assert!(!load_is_current(token));
-        assert!(load_is_current(next));
+        let token = LOADS.note();
+        assert!(LOADS.current(token));
+        let next = LOADS.note();
+        assert!(!LOADS.current(token));
+        assert!(LOADS.current(next));
     }
 
     #[test]
@@ -1497,6 +1526,28 @@ mod tests {
     }
 
     #[test]
+    fn a_load_waits_until_the_site_serves_the_audio() {
+        // GP-6, as seen on 2026-12-24: the picture's address works at once, the
+        // audio's answers 403 until `available_at`, and mpv plays on silently.
+        let value = serde_json::json!({
+            "title": "A dubbed video",
+            "formats": [
+                { "format_id": "140-21", "vcodec": "none", "acodec": "mp4a.40.2", "url": "https://cdn/a.m4a", "abr": 129.5, "language_preference": 10, "available_at": 1016 },
+                { "format_id": "18", "height": 360, "vcodec": "avc1", "acodec": "mp4a.40.2", "url": "https://cdn/m.mp4", "available_at": 1005 },
+                { "format_id": "270", "height": 1080, "vcodec": "avc1", "acodec": "none", "url": "https://cdn/v.m3u8", "available_at": 999 }
+            ]
+        });
+        let preview = parse_video("https://www.youtube.com/watch?v=x", &value).unwrap();
+        let job = crate::streams::get(&preview.job).unwrap();
+        let wait = |height, now| ready_wait(crate::streams::choose(&job, Some(height)).unwrap().ready_at, now);
+        assert_eq!(wait(1080, 1000), Duration::from_secs(16), "the pair waits for its audio");
+        assert_eq!(wait(360, 1000), Duration::from_secs(5), "a combined format waits for itself only");
+        assert_eq!(wait(1080, 1016), Duration::ZERO, "a later quality change does not wait");
+        assert_eq!(ready_wait(u64::MAX, 1000), READY_WAIT_LIMIT, "a wrong answer cannot block a load");
+        assert_eq!(ready_wait(0, 1000), Duration::ZERO, "a site without the field loads at once");
+    }
+
+    #[test]
     fn length_quoting_keeps_commas_and_equals() {
         assert_eq!(quoted("a,b=c"), "%5%a,b=c");
     }
@@ -1514,6 +1565,7 @@ mod tests {
                 video: "https://cdn/v.mp4".into(),
                 audio: Some("https://cdn/a.m4a".into()),
                 headers: Vec::new(),
+                ready_at: 0,
             }],
         };
         let args = play_args(&job, Some(360), None).unwrap();
@@ -1589,6 +1641,7 @@ mod tests {
                     ("User-Agent".into(), "Mozilla (KHTML, like Gecko)".into()),
                     ("Accept".into(), "text/html,application/xhtml+xml".into()),
                 ],
+                ready_at: 0,
             }],
         };
         let args = play_args(&job, Some(1080), Some(12.5)).unwrap();
@@ -1625,6 +1678,7 @@ mod tests {
                 video: "https://cdn/live-v.m3u8".into(),
                 audio: Some("https://cdn/live-a.m3u8".into()),
                 headers: Vec::new(),
+                ready_at: 0,
             }],
         };
         let args = play_args(&job, Some(1080), None).unwrap();

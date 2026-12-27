@@ -20,6 +20,8 @@ pub struct StreamFormat {
     pub video: String,
     pub audio: Option<String>,
     pub headers: Vec<(String, String)>,
+    /// Unix seconds from which the site serves both addresses; 0 is at once.
+    pub ready_at: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +128,7 @@ mod tests {
             video: format!("https://cdn.example/{height}.mp4"),
             audio: audio.map(|a| a.to_string()),
             headers: Vec::new(),
+            ready_at: 0,
         }
     }
 

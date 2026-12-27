@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-legacy-resume"
+description = "Enables the legacy_resume command without any pre-configured scope."
+commands.allow = ["legacy_resume"]
+
+[[permission]]
+identifier = "deny-legacy-resume"
+description = "Denies the legacy_resume command without any pre-configured scope."
+commands.deny = ["legacy_resume"]

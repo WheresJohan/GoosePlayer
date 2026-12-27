@@ -364,16 +364,21 @@ pub fn check_read_name(name: &str) -> Result<(), String> {
 /// flags, the index and ONE options argument, a list joined with `,`.
 pub fn load_args(path: &str, start: Option<f64>) -> Vec<Value> {
     let mut options: Vec<String> = Vec::new();
-    if !crate::links::is_stream_url(path) {
+    // libmpv reports local filenames with Windows separators. Submit that
+    // same spelling so the exact playback ownership check can bind the entry.
+    let filename = if crate::links::is_stream_url(path) {
+        path.to_owned()
+    } else {
         options.push("access-references=no".into());
-    }
+        path.replace('/', "\\")
+    };
     if let Some(seconds) = start {
         if seconds.is_finite() && seconds >= 0.0 {
             options.push(format!("start=+{seconds:.3}"));
         }
     }
     let mut args: Vec<Value> = vec![
-        Value::String(path.to_string()),
+        Value::String(filename),
         Value::String("replace".into()),
         Value::from(-1),
     ];
@@ -513,22 +518,48 @@ fn check_read_for_page(name: &str, format: &str) -> Result<(), String> {
     })
 }
 
+fn volume_matches(text: &str, expected: Option<&str>) -> bool {
+    expected.is_none_or(|disk| crate::volume::id(Path::new(text)).as_deref() == Some(disk))
+}
+
 #[tauri::command]
 pub async fn mpv_load(
     app: AppHandle,
     path: String,
     start: Option<f64>,
     session: Option<u64>,
-) -> Result<(), String> {
+    expected_volume: Option<String>,
+    attempt: u64,
+) -> Result<Option<Value>, String> {
     let text = path.trim();
+    let token = crate::load_order::LOADS.note();
     check_load_for_page(text)?;
-    // A fresh load (local file or direct URL) starts a new playback session,
-    // so an earlier clear no longer blocks recording its new progress.
-    let state = app.state::<std::sync::Mutex<crate::resume::ResumeStore>>();
-    crate::engine::lock(&state).begin_session_for(text, session);
-    // H8.1: a new load raises the token any delayed live work watches.
-    crate::ytdlp::note_load();
-    run(app, "loadfile".into(), load_args(text, start)).await
+    tauri::async_runtime::spawn_blocking(move || {
+        let text = path.trim();
+        use crate::load_order::Checked;
+        match crate::load_order::LOADS.commit_checked(
+            token,
+            || volume_matches(text, expected_volume.as_deref()),
+            || {
+                {
+                    let state = app.state::<std::sync::Mutex<crate::resume::ResumeStore>>();
+                    let mut store = crate::engine::lock(&state);
+                    let source = crate::disk::begin(text, &store);
+                    store.begin_session_for(&source, session);
+                }
+                crate::load_playback(&app, &load_args(text, start), token, session, attempt)
+                    .map(|owner| Some(serde_json::json!(crate::completion::publish(token, owner))))
+            },
+            || crate::stop_playback(&app),
+        ) {
+            None => Ok(Some(serde_json::json!("skipped"))),
+            Some(Checked::Loaded(result)) => result,
+            Some(Checked::Refused { stopped: true }) => Ok(Some(serde_json::json!("volume_refused"))),
+            Some(Checked::Refused { stopped: false }) => Ok(Some(serde_json::json!("volume_refused_stop_failed"))),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn check_load_for_page(text: &str) -> Result<(), String> {
@@ -571,6 +602,20 @@ async fn run(app: AppHandle, name: String, args: Vec<Value>) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bound_volume_rejects_replacement_or_unknown() {
+        let file = std::env::temp_dir().join(format!("gp-load-{}.mkv", std::process::id()));
+        let path = file.to_str().unwrap();
+        assert!(!volume_matches(path, Some("one")));
+        std::fs::write(&file, b"video").unwrap();
+        let disk = crate::volume::id(&file);
+        assert!(!volume_matches(path, Some("different")));
+        assert!(volume_matches(path, disk.as_deref()));
+        assert!(volume_matches(path, None));
+        assert!(volume_matches("https://example.com/stream", None));
+        std::fs::remove_file(file).unwrap();
+    }
 
     #[test]
     fn page_refusals_keep_rules_but_do_not_log_private_inputs() {
@@ -791,6 +836,14 @@ mod tests {
         assert!(check_command("frame-step", &[]).is_ok());
         assert!(check_command("frame-step", &[json!(1)]).is_err());
         assert!(check_command("seek", &[json!("1"), json!("absolute")]).is_err());
+    }
+
+    #[test]
+    fn local_load_matches_mpv_separators_without_rewriting_urls() {
+        assert_eq!(load_args(r"C:/Media\film.mkv", None)[0], json!(r"C:\Media\film.mkv"));
+        assert_eq!(load_args("//nas/share/movie.mp4", None)[0], json!(r"\\nas\share\movie.mp4"));
+        let stream = "https://example.com/a/b?next=/c";
+        assert_eq!(load_args(stream, None)[0], json!(stream));
     }
 
     #[test]

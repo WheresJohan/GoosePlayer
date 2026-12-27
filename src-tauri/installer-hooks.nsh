@@ -1,5 +1,7 @@
 ; Explorer can keep the r2 image for an unchanged exe path. Give default
 ; shortcuts a distinct icon path, preserving user icons and other properties.
+; New artwork needs a new file name: 0.8.1 set gooseplayer-outline.ico, and
+; Explorer can keep that image too. That path counts as ours, not the user's.
 !macro RefreshGooseIcon name link
   ${If} ${FileExists} "${link}"
     !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
@@ -13,10 +15,13 @@
         ${IfThen} $3 != "$INSTDIR\${MAINBINARYNAME}.exe" ${|} Goto release_${name} ${|}
         ${IShellLink::GetIconLocation} $0 '(.r3, ${NSIS_MAX_STRLEN}, .r4).r2'
         ${IfThen} $2 != 0 ${|} Goto release_${name} ${|}
-        ${IfThen} $3 != "" ${|} Goto release_${name} ${|}
+        ${If} $3 != ""
+        ${AndIf} $3 != "$INSTDIR\gooseplayer-outline.ico"
+          Goto release_${name}
+        ${EndIf}
         ${IfThen} $4 != 0 ${|} Goto release_${name} ${|}
 
-        ${IShellLink::SetIconLocation} $0 '("$INSTDIR\gooseplayer-outline.ico", 0).r2'
+        ${IShellLink::SetIconLocation} $0 '("$INSTDIR\gooseplayer-glow.ico", 0).r2'
         ${IfThen} $2 != 0 ${|} Goto release_${name} ${|}
         ${IPersistFile::Save} $1 '("${link}", 1).r2'
         ${If} $2 = 0
@@ -40,6 +45,11 @@
 !macro NSIS_HOOK_POSTUNINSTALL
   ${If} $UpdateMode <> 1
     SetShellVarContext current
+    ; The icon file of 0.8.1. An update leaves it for shortcuts it does not
+    ; change, such as taskbar pins, and it is not in this version's file list.
+    Delete "$INSTDIR\gooseplayer-outline.ico"
+    RMDir "$INSTDIR"
+
     ; The browser link type points to a program that is gone now.
     ; A newer setup started by hand runs this uninstaller in place, without
     ; /UPDATE, and puts the program back: the link type stays valid then.

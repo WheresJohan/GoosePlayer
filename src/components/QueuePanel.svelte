@@ -11,6 +11,8 @@
   import { queueStore } from "../lib/queueStore";
   import { isYouTubeWatchUrl } from "../lib/queue";
   import { formatTime } from "../lib/format";
+  import { openContextMenu } from "../lib/contextMenu.svelte";
+  import { queueMenu } from "../lib/itemMenus";
   import { isStreamUrl, type QueueItem } from "../lib/types";
 
   // Playing from the panel goes through the queue index, so the rest of
@@ -46,6 +48,33 @@
     else void player.playQueueIndex(index);
   }
 
+  // A move or removal rebuilds the rows, so the focused button disappears and
+  // the keyboard would leave the dialog. Give the focus back to the same item,
+  // or to the row that took its place.
+  let listEl = $state<HTMLUListElement | null>(null);
+  let focused: { path: string; index: number; button: number } | null = null;
+
+  function rememberFocus(event: FocusEvent) {
+    const row = (event.target as HTMLElement).closest<HTMLElement>("[data-index]");
+    if (!row) return;
+    const index = Number(row.dataset.index);
+    const button = Array.from(row.querySelectorAll("button")).indexOf(event.target as HTMLButtonElement);
+    focused = { path: player.queue[index].path, index, button };
+  }
+
+  $effect(() => {
+    const paths = player.queue.map((item) => item.path);
+    if (!focused || !listEl || document.activeElement !== document.body) return;
+    const { path, index, button } = focused;
+    // The nearest one: a file can be queued twice.
+    const same = paths.flatMap((other, at) => (other === path ? [at] : []));
+    same.sort((a, b) => Math.abs(a - index) - Math.abs(b - index));
+    const row = listEl.querySelector(`[data-index="${same[0] ?? Math.min(index, paths.length - 1)}"]`);
+    const buttons = Array.from(row?.querySelectorAll("button") ?? []);
+    const target = buttons[button]?.disabled === false ? buttons[button] : buttons.find((item) => !item.disabled);
+    (target ?? listEl).focus({ preventScroll: true });
+  });
+
   function onKeydown(event: KeyboardEvent, index: number) {
     if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
       event.preventDefault();
@@ -53,17 +82,36 @@
     }
   }
 
-  function onDragStart(event: DragEvent, index: number) {
-    event.dataTransfer?.setData("text/plain", String(index));
-    if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+  // Native file handling in WebView2 can consume HTML drops.
+  // Capture internal mouse gestures separately from external files.
+  let drag: { id: number; from: number; y: number; queue: QueueItem[] } | null = null;
+  let destination = $state(-1);
+
+  function startMove(event: PointerEvent, from: number) {
+    if (drag || event.button !== 0 || event.pointerType !== "mouse" ||
+        (event.target as Element).closest("button")) return;
+    event.preventDefault();
+    (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+    drag = { id: event.pointerId, from, y: event.clientY, queue: player.queue };
   }
 
-  function onDrop(event: DragEvent, index: number) {
-    event.preventDefault();
-    const raw = event.dataTransfer?.getData("text/plain");
-    if (raw === undefined || raw === "") return;
-    const from = Number(raw);
-    if (Number.isFinite(from)) player.moveQueueIndex(from, index);
+  function trackMove(event: PointerEvent) {
+    if (!drag || event.pointerId !== drag.id) return;
+    const row = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>("[data-index]");
+    destination = row && listEl?.contains(row) && Math.abs(event.clientY - drag.y) >= 4
+      ? Number(row.dataset.index) : -1;
+  }
+
+  function endMove(event: PointerEvent) {
+    if (!drag || event.pointerId !== drag.id) return;
+    const { from, queue } = drag;
+    if (event.type === "pointerup") trackMove(event);
+    const to = destination;
+    drag = null;
+    destination = -1;
+    if (event.type === "pointerup" && queue === player.queue && to >= 0 && from !== to) {
+      player.moveQueueIndex(from, to);
+    }
   }
 
   function addLink() {
@@ -145,6 +193,12 @@
     >
       Autoplay {player.settings.autoplayNext ? "on" : "off"}
     </button>
+    <button
+      class="btn small"
+      title="Shuffle upcoming videos"
+      disabled={busy || player.queueIndex < 0 || player.queue.length - player.queueIndex < 3}
+      onclick={() => player.shuffleUpcoming()}
+    >Shuffle</button>
     {#if player.youtubeOpen && isYouTubeWatchUrl(player.youtubeUrl)}
       <button class="btn small" onclick={() => player.queueCurrentYouTube()}>Add this YouTube video</button>
     {/if}
@@ -172,6 +226,8 @@
       role="listbox"
       aria-label="Queue entries"
       tabindex="0"
+      bind:this={listEl}
+      onfocusin={rememberFocus}
       onkeydown={(event) => {
         const target = event.target as HTMLElement;
         const li = target.closest<HTMLElement>("[data-index]");
@@ -184,15 +240,18 @@
           id={`queue-item-${index}`}
           class="queue-item"
           class:current
-          draggable="true"
+          class:destination={destination === index}
           role="option"
           aria-selected={current}
           data-index={index}
           aria-label={`Queue item ${index + 1}: ${item.name}. ${current ? "Now playing." : ""} Use Alt plus Up or Down to reorder.`}
-          ondragstart={(event) => onDragStart(event, index)}
-          ondragover={(event) => event.preventDefault()}
-          ondrop={(event) => onDrop(event, index)}
+          onpointerdown={(event) => startMove(event, index)}
+          onpointermove={trackMove}
+          onpointerup={endMove}
+          onpointercancel={endMove}
+          onlostpointercapture={endMove}
           ondblclick={() => playAt(index)}
+          oncontextmenu={(event) => openContextMenu(event, item.name, queueMenu(item, index, playAt))}
         >
           <span class="queue-index" aria-hidden="true">{current ? "▶" : index + 1}</span>
           <span class="queue-main">
@@ -240,6 +299,9 @@
         </li>
       {/each}
     </ul>
+    {#if player.queueIndex >= 0 && !player.hasNext}
+      <p class="queue-empty">Nothing is queued after this video.</p>
+    {/if}
   {/if}
 
   <p class="queue-hint">Drag an item to reorder, or focus one and press Alt+↑ / Alt+↓. “Next” plays a video right after this one.</p>
@@ -288,6 +350,7 @@
     border-color: var(--accent);
     background: var(--panel);
   }
+  .queue-item.destination,
   .queue-item:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;

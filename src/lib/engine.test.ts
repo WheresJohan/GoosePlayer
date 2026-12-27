@@ -30,13 +30,14 @@ describe("mpv property values", () => {
     expect(mocks.invoke).toHaveBeenLastCalledWith("mpv_set_property", { name: "speed", value: "1.5" });
   });
 
-  it("loadMedia sends only the path and a start time, never option text", async () => {
+  it("loadMedia sends the path, start time and attempt, never option text", async () => {
     await loadMedia("C:\\Media\\film.mkv");
-    expect(mocks.invoke).toHaveBeenCalledWith("mpv_load", { path: "C:\\Media\\film.mkv", start: null });
+    expect(mocks.invoke).toHaveBeenCalledWith("mpv_load", { path: "C:\\Media\\film.mkv", start: null, attempt: 0 });
     await loadMedia("https://example.com/x.m3u8", 12.5);
     expect(mocks.invoke).toHaveBeenLastCalledWith("mpv_load", {
       path: "https://example.com/x.m3u8",
       start: 12.5,
+      attempt: 0,
     });
   });
 });

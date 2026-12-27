@@ -2,6 +2,7 @@
 mod acl_check;
 #[cfg(test)]
 mod version_check;
+mod volume;
 mod browse;
 mod dlna;
 mod engine;
@@ -17,11 +18,15 @@ mod library;
 mod library_scan;
 mod linktype;
 mod links;
+mod load_order;
+mod completion;
 mod media_sessions;
 mod mpv_guard;
 mod ocr;
 mod paths;
+mod disk;
 mod picture_subs;
+mod recent_hidden;
 mod resume;
 mod screenshot;
 mod settings;
@@ -102,6 +107,7 @@ fn settings_with_current_native_fields(mut settings: Settings, current: &Setting
     settings.shares = current.shares.clone();
     settings.media_servers = current.media_servers.clone();
     settings.library_sources = current.library_sources.clone();
+    settings.library_volumes = current.library_volumes.clone();
     settings.library_scan_stamps = current.library_scan_stamps.clone();
     settings.last_update_check = current.last_update_check;
     // Shortcuts are rebound through rebind_shortcut/reset_shortcuts, not by
@@ -274,6 +280,17 @@ fn browse_recent(recent: State<'_, Mutex<RecentFolders>>) -> Vec<String> {
     lock(&recent).0.clone()
 }
 
+/// The shares the browser may open: the ones the owner added, and the library
+/// folders that sit on a share.
+fn browsable_shares(settings: &Settings) -> Vec<settings::Share> {
+    let mut shares = settings.shares.clone();
+    shares.extend(settings.library_sources.iter().map(|path| settings::Share {
+        name: String::new(),
+        path: path.clone(),
+    }));
+    shares
+}
+
 /// G3.2: list one folder. `None` or an empty text gives the drive list, which
 /// is where the browser starts when no file was opened yet.
 ///
@@ -300,6 +317,7 @@ async fn browse_list(
             places,
         });
     }
+    let shares = browsable_shares(&settings);
     let folder = browse::checked_folder(&wanted, &shares)?;
     let shown = folder.to_string_lossy().to_string();
     let (entries, more) = tauri::async_runtime::spawn_blocking(move || {
@@ -315,7 +333,9 @@ async fn browse_list(
         parent: PathBuf::from(&shown)
             .parent()
             .map(|parent| parent.to_string_lossy().to_string())
-            .filter(|parent| !parent.is_empty()),
+            .filter(|parent| !parent.is_empty())
+            // Above a tracked folder on a share is a place the browser refuses.
+            .filter(|parent| !parent.starts_with("\\\\") || browse::inside_a_share(parent, &shares)),
         path: shown,
         entries,
         more,
@@ -507,18 +527,81 @@ fn library_sources_shared(state: &Mutex<Settings>) -> Vec<String> {
 
 #[tauri::command]
 fn library_sources(state: State<'_, Mutex<Settings>>) -> Vec<String> {
-    library_sources_of(&lock(&state))
+    // Another window may have added or removed a folder.
+    library_sources_shared(&state)
+}
+
+/// The tracked folders that cannot be read now, or whose path leads to another
+/// disk than the one that was tracked. They stay tracked: this only
+/// tells the page which ones to mark. Every folder gets its own thread, because
+/// a share that does not answer takes as long as Windows takes to give up.
+#[tauri::command]
+async fn library_offline_sources(
+    state: State<'_, Mutex<Settings>>,
+    path: Option<String>,
+) -> Result<Vec<String>, String> {
+    let settings = lock(&state).clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = paths::settings_file();
+        let mut settings = if file.exists() { settings::load_from(&file) } else { settings };
+        if let Some(path) = path {
+            keep_sources_holding(&mut settings, &path);
+        }
+        away_sources(&settings, volume::id)
+    })
+        .await
+        .map_err(|error| format!("The folders could not be checked: {error}"))
+}
+
+/// Before one file starts: only its own folders, so that a share elsewhere that
+/// does not answer cannot hold it up.
+fn keep_sources_holding(settings: &mut Settings, path: &str) {
+    settings.library_sources.retain(|source| {
+        history::covered_by(path, &history::folder_roots(std::slice::from_ref(source)))
+    });
+}
+
+#[cfg(test)]
+fn offline_sources(sources: Vec<String>) -> Vec<String> {
+    away_sources(&Settings { library_sources: sources, ..Settings::default() }, volume::id)
+}
+
+fn away_sources(
+    settings: &Settings,
+    volume: fn(&std::path::Path) -> Option<String>,
+) -> Vec<String> {
+    let checks: Vec<_> = settings
+        .library_sources
+        .iter()
+        .cloned()
+        .map(|source| {
+            let expected = settings.volume_of(&source).map(str::to_string);
+            std::thread::spawn(move || {
+                let away = std::fs::read_dir(&source).is_err()
+                    || expected.is_some_and(|disk| volume(source.as_ref()) != Some(disk));
+                away.then_some(source)
+            })
+        })
+        .collect();
+    checks
+        .into_iter()
+        .filter_map(|check| check.join().ok().flatten())
+        .collect()
 }
 
 /// G4.1: "when the Library opens and the time of a source folder has changed
 /// since the last scan". Answers now and remembers the new stamps.
 #[tauri::command]
-fn library_open_scan_due(state: State<'_, Mutex<Settings>>) -> Result<bool, String> {
+async fn library_open_scan_due(state: State<'_, Mutex<Settings>>) -> Result<bool, String> {
     // Do not claim the new stamps here: they are recorded only after a complete
     // scan, so an incomplete scan remains due at the next open.
     let next = lock(&state).clone();
-    let (due, _stamps) = library_scan::due(&next.library_scan_stamps, &next.library_sources);
-    Ok(due)
+    // Off the main thread: a disconnected share can take long to answer.
+    tauri::async_runtime::spawn_blocking(move || {
+        library_scan::due(&next.library_scan_stamps, &next.library_sources).0
+    })
+    .await
+    .map_err(|error| format!("The library folders could not be checked: {error}"))
 }
 
 /// One scan pass over the selected sources. Only a complete enumeration (no
@@ -664,6 +747,75 @@ fn scan_library_sources(
     scan_library_sources_with_limit(conn, sources, library_scan::SCAN_LIMIT)
 }
 
+/// What one pass over the tracked folders found.
+#[derive(Default)]
+struct SourcesRead {
+    files: Vec<library_scan::Scanned>,
+    /// Read to the end: a missing file there may leave the library.
+    read: Vec<String>,
+    /// Not read, or only in part: every entry there stays.
+    unread: Vec<String>,
+    /// The part of `unread` whose path leads to a disk that is not, or may not
+    /// be, the tracked one. Nothing of it was taken over.
+    refused: Vec<String>,
+    /// Disks to remember for folders that have none yet.
+    volumes: Vec<(String, String)>,
+}
+
+/// Read every tracked folder that is on its own disk. `volume` is `volume::id`,
+/// and `current` turns false when the folder list changed (then: `None`).
+fn read_library_sources(
+    conn: &rusqlite::Connection,
+    settings: &Settings,
+    volume: impl Fn(&std::path::Path) -> Option<String>,
+    current: impl Fn() -> bool,
+) -> Result<Option<SourcesRead>, String> {
+    let mut out = SourcesRead::default();
+    for source in &settings.library_sources {
+        let folder = std::path::Path::new(source);
+        let expected = settings.volume_of(source);
+        let before = volume(folder);
+        if expected.is_some() && before.as_deref() != expected {
+            if std::fs::read_dir(folder).is_ok() {
+                out.refused.push(source.clone());
+            }
+            out.unread.push(source.clone());
+            continue;
+        }
+        let outcome = library_scan::scan_folder_full(folder);
+        if !current() {
+            return Ok(None);
+        }
+        // The disk can be changed while it is being read.
+        let same_disk = volume(folder) == before;
+        let recognised = expected.is_some()
+            || before.is_none()
+            || history::library_recognises(
+                conn,
+                source,
+                outcome.files.iter().map(|file| (file.path.as_str(), file.size)),
+            )?;
+        if !same_disk || !recognised {
+            // A folder that is not there now is offline, not another disk.
+            if folder.is_dir() {
+                out.refused.push(source.clone());
+            }
+            out.unread.push(source.clone());
+            continue;
+        }
+        if let (None, Some(disk)) = (expected, before) {
+            out.volumes.push((source.clone(), disk));
+        }
+        if outcome.complete { &mut out.read } else { &mut out.unread }.push(source.clone());
+        out.files.extend(outcome.files);
+    }
+    // A tracked folder can lie inside another one.
+    let refused = history::folder_roots(&out.refused);
+    out.files.retain(|file| !history::covered_by(&file.path, &refused));
+    out.volumes.retain(|(source, _)| !history::covered_by(source, &refused));
+    Ok(Some(out))
+}
+
 fn append_message(message: &mut String, text: &str) {
     if text.is_empty() {
         return;
@@ -720,23 +872,65 @@ async fn library_add_source(
     let Some(folder) = picked else {
         return Ok(library_sources_of(&lock(&state)));
     };
-    let path = folder.to_string();
-    let already_present = lock(&state)
-        .library_sources
-        .iter()
-        .any(|kept| kept.eq_ignore_ascii_case(path.trim()));
-    let (saved, ()) = with_settings_locked(&paths::settings_file(), state.inner(), |next| {
-        add_library_source_to(next, &path)
+    track_library_source(&state, &folder.to_string())
+}
+
+/// The folder browser's "Add to library": the folder that is open there, held
+/// to the same rule as opening it.
+#[tauri::command]
+fn library_track_folder(
+    state: State<'_, Mutex<Settings>>,
+    path: String,
+) -> Result<Vec<String>, String> {
+    let shares = browsable_shares(&lock(&state));
+    let folder = browse::checked_folder(&path, &shares)?;
+    // `C:\Films\..\Films` and `C:/Films` are the folder `C:\Films`.
+    let folder = std::path::absolute(&folder).map_err(|error| error.to_string())?;
+    std::fs::read_dir(&folder).map_err(|error| browse::folder_error(&folder, &error))?;
+    track_library_source(&state, &folder.to_string_lossy())
+}
+
+fn track_library_source(state: &Mutex<Settings>, path: &str) -> Result<Vec<String>, String> {
+    // Before the lock: a share can take long to answer.
+    let disk = volume::id(path.as_ref());
+    let (saved, ()) = with_settings_locked(&paths::settings_file(), state, |next| {
+        add_new_library_source(next, path)?;
+        if let Some(disk) = disk {
+            next.remember_volume(path, disk);
+        }
+        Ok(())
     })?;
-    if !already_present {
-        bump_library_generation();
-        // Persist the change in the shared database too: a scan in another
-        // process that started before this add sees the new revision at
-        // commit, writes nothing, and retries with the saved source list.
-        let conn = history::open_default()?;
-        history::library_bump_source_revision(&conn)?;
-    }
+    bump_library_generation();
+    // Persist the change in the shared database too: a scan in another
+    // process that started before this add sees the new revision at
+    // commit, writes nothing, and retries with the saved source list.
+    let conn = history::open_default()?;
+    history::library_bump_source_revision(&conn)?;
     Ok(library_sources_of(&saved))
+}
+
+/// Adds a folder, or says why the list did not change.
+fn add_new_library_source(settings: &mut Settings, path: &str) -> Result<(), String> {
+    let tracked = |settings: &Settings| {
+        settings
+            .library_sources
+            .iter()
+            .any(|kept| settings::same_source(kept, path))
+    };
+    if tracked(settings) {
+        return Err("That folder is already in the library.".into());
+    }
+    if settings.library_sources.len() >= settings::MAX_SOURCES {
+        return Err(format!(
+            "The library holds {} folders at most. Untrack one first.",
+            settings::MAX_SOURCES
+        ));
+    }
+    add_library_source_to(settings, path)?;
+    if !tracked(settings) {
+        return Err("GoosePlayer cannot keep that folder in the library.".into());
+    }
+    Ok(())
 }
 
 fn add_library_source_to(settings: &mut Settings, path: &str) -> Result<(), String> {
@@ -747,7 +941,7 @@ fn add_library_source_to(settings: &mut Settings, path: &str) -> Result<(), Stri
     if settings
         .library_sources
         .iter()
-        .any(|kept| kept.eq_ignore_ascii_case(text))
+        .any(|kept| settings::same_source(kept, text))
     {
         return Ok(());
     }
@@ -763,7 +957,7 @@ fn library_remove_source(
 ) -> Result<Vec<String>, String> {
     let (saved, ()) = with_settings_locked(&paths::settings_file(), state.inner(), |next| {
         next.library_sources
-            .retain(|kept| !kept.eq_ignore_ascii_case(path.trim()));
+            .retain(|kept| !settings::same_source(kept, &path));
         Ok(())
     })?;
     bump_library_generation();
@@ -859,36 +1053,33 @@ async fn library_scan(state: State<'_, Mutex<Settings>>) -> Result<ScanSummary, 
             if latest_sources != snapshot_for_scan.sources
                 || history::library_source_revision(&conn)? != revision
             {
-                return Ok::<Option<(ScanSummary, bool)>, String>(None);
+                return Ok(None);
             }
             // Enumerate every source completely (no file-count cap starving
             // later folders); an unreadable subtree marks the pass
             // incomplete so nothing is pruned (candidate Review #12, r2
             // traversal status).
-            let mut scanned: Vec<library_scan::Scanned> = Vec::new();
-            let mut complete = true;
-            for source in &snapshot_for_scan.sources {
-                let outcome = library_scan::scan_folder_full(std::path::Path::new(source));
-                complete &= outcome.complete;
-                scanned.extend(outcome.files);
-                if library_generation() != generation {
-                    return Ok::<Option<(ScanSummary, bool)>, String>(None);
-                }
-            }
+            let Some(SourcesRead { files: mut scanned, read, unread, refused, volumes }) =
+                read_library_sources(&conn, &fallback_for_scan, volume::id, || {
+                    library_generation() == generation
+                })?
+            else {
+                return Ok(None);
+            };
             // Overlapping roots must not index the same file twice.
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             scanned.retain(|file| {
                 seen.insert(library::same_file_key(std::path::Path::new(&file.path)))
             });
             if library_generation() != generation {
-                return Ok::<Option<(ScanSummary, bool)>, String>(None);
+                return Ok(None);
             }
             let fresh_before = read_scan_settings_fresh(
                 &settings_path_for_scan,
                 &fallback_for_scan,
                 &snapshot_for_scan,
             );
-            let effective_complete = complete && fresh_before;
+            let effective_complete = unread.is_empty() && fresh_before;
             // One transaction validates the epoch + source revision and
             // applies every upsert and the prune atomically (see
             // `library_commit_scan`). Nothing was written before this
@@ -905,19 +1096,36 @@ async fn library_scan(state: State<'_, Mutex<Settings>>) -> Result<ScanSummary, 
                     file_time: file.file_time,
                 })
                 .collect();
-            let removed = match history::library_commit_scan(
-                &conn, epoch, revision, &commit_files, effective_complete,
+            let removed = match history::library_commit_folder_scan(
+                &conn,
+                epoch,
+                revision,
+                &commit_files,
+                fresh_before.then_some((&read[..], &unread[..])),
             )? {
                 Some(removed) => removed,
-                None => return Ok::<Option<(ScanSummary, bool)>, String>(None),
+                None => return Ok(None),
             };
             let mut matched = 0usize;
             let mut posters = 0usize;
             let mut message = if effective_complete {
                 String::new()
+            } else if fresh_before && unread.len() == refused.len() {
+                String::new()
+            } else if fresh_before {
+                "Some folders could not be read, so their entries were kept.".to_string()
             } else {
                 "Some folders could not be read, changed during the scan, or the scan was incomplete, so nothing was removed from the library.".to_string()
             };
+            if !refused.is_empty() {
+                append_message(
+                    &mut message,
+                    &format!(
+                        "{} does not look like the disk that was tracked, so its entries were kept and nothing was added. Connect that disk again, or untrack the folder and add it again to use what is there now.",
+                        refused.join(", ")
+                    ),
+                );
+            }
             if !key.trim().is_empty() {
                 let mut limiter = tmdb::Limiter::new();
                 let refresh_before = now_ms() - history::TMDB_REFRESH_MS;
@@ -984,15 +1192,20 @@ async fn library_scan(state: State<'_, Mutex<Settings>>) -> Result<ScanSummary, 
                 removed,
                 message,
             };
-            Ok::<Option<(ScanSummary, bool)>, String>(Some((
-                summary,
-                effective_complete && fresh_final,
-            )))
+            Ok::<_, String>(Some((summary, effective_complete && fresh_final, volumes)))
         })
         .await
         .map_err(|error| format!("The scan failed: {error}"))??;
         match result {
-            Some((summary, complete)) => {
+            Some((summary, complete, volumes)) => {
+                if !volumes.is_empty() {
+                    with_settings_locked(&settings_path, &state, |next| {
+                        for (source, disk) in volumes {
+                            next.remember_volume(&source, disk);
+                        }
+                        Ok(())
+                    })?;
+                }
                 // Record the stamps only after a complete, still-fresh
                 // committed scan (r2); an incomplete scan stays due.
                 record_scan_stamps_after(&state, complete, &settings_path, Some(&snapshot))?;
@@ -1022,14 +1235,17 @@ fn library_list(
     sort: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
+    state: State<'_, Mutex<Settings>>,
 ) -> Result<serde_json::Value, String> {
     let conn = history::open_default()?;
-    let (rows, total) = history::library_rows(
+    let settings = lock(&state).clone();
+    let (rows, total) = history::library_rows_on(
         &conn,
         &query.unwrap_or_default(),
         &sort.unwrap_or_else(|| "title".into()),
         limit.unwrap_or(60),
         offset.unwrap_or(0),
+        |path| disk::tracked(&settings, path),
     )?;
     Ok(serde_json::json!({ "rows": rows, "total": total }))
 }
@@ -1412,8 +1628,9 @@ fn get_resume(
     if !enabled {
         return None;
     }
+    let source = disk::wanted(&path, None);
     let store = lock(&state);
-    store.point_for(&path)
+    store.point_for(&source)
 }
 
 #[tauri::command]
@@ -1424,6 +1641,10 @@ fn save_resume(
     duration: f64,
     session: Option<u64>,
 ) {
+    if position > resume::MIN_POSITION && !disk::may_save(&path, position, duration) {
+        return;
+    }
+    let path = disk::playing(&path);
     let mut store = lock(&state);
     let resume_path = store.path().to_path_buf();
     let _ = crate::file_lock::with_file_lock(&resume_path, || {
@@ -1450,6 +1671,7 @@ fn clear_resume(
     path: String,
     session: Option<u64>,
 ) {
+    let path = disk::playing(&path);
     let mut store = lock(&state);
     let resume_path = store.path().to_path_buf();
     let _ = crate::file_lock::with_file_lock(&resume_path, || {
@@ -1720,9 +1942,33 @@ fn window_always_on_top(app: AppHandle) -> Result<bool, String> {
 
 /// Round 7: Home. Stops the engine's file so the view shows the start screen.
 #[tauri::command]
-fn close_file(state: State<'_, Mutex<ResumeStore>>) {
+async fn close_file(app: AppHandle) -> Result<(), String> {
+    let token = load_order::LOADS.note();
+    tauri::async_runtime::spawn_blocking(move || {
+        load_order::LOADS.home(token, || stop_playback(&app)).unwrap_or(Ok(()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// Only under the main load lock. Never call mpv with the resume lock held.
+fn stop_playback(app: &AppHandle) -> Result<(), String> {
+    let state = app.state::<Mutex<ResumeStore>>();
     lock(&state).end_session();
-    engine::submit("stop", Vec::new());
+    disk::finish();
+    app.mpv().command("stop", &Vec::new(), "main").map(|_| ()).map_err(|_| {
+        paths::log("playback: stop failed");
+        "Could not stop playback.".to_string()
+    })
+}
+
+fn load_playback(app: &AppHandle, args: &Vec<serde_json::Value>, token: u64, session: Option<u64>, attempt: u64)
+    -> Result<Option<completion::Owner>, String> {
+    if let Err(error) = app.mpv().command("loadfile", args, "main") {
+        let _ = stop_playback(app);
+        return Err(error.to_string());
+    }
+    Ok(completion::capture(app, token, session, attempt, args.first().and_then(|v| v.as_str())))
 }
 
 #[tauri::command]
@@ -1811,6 +2057,35 @@ fn set_always_on_top(app: AppHandle, on: bool) {
     }
 }
 
+/// Tauri gives Windows only the largest frame of the icon, so the taskbar and
+/// Alt+Tab would show that one shrunk. Load the frames made for the small and
+/// large size of this screen from the exe instead.
+#[cfg(target_os = "windows")]
+fn use_native_icon_sizes(window: &tauri::Window) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, GetWindowLongPtrW, LoadImageW, SendMessageW, GWLP_HINSTANCE, ICON_BIG,
+        ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXICON, SM_CXSMICON, WM_SETICON,
+    };
+    let Ok(hwnd) = window.hwnd() else { return };
+    let hwnd = HWND(hwnd.0);
+    for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
+        unsafe {
+            let exe = HINSTANCE(GetWindowLongPtrW(hwnd, GWLP_HINSTANCE) as _);
+            let size = GetSystemMetrics(metric);
+            // 32512 is the id tauri-build gives the exe icon.
+            let id = PCWSTR(32512 as _);
+            match LoadImageW(exe, id, IMAGE_ICON, size, size, LR_DEFAULTCOLOR) {
+                Ok(icon) => {
+                    SendMessageW(hwnd, WM_SETICON, WPARAM(kind as _), LPARAM(icon.0 as _));
+                }
+                Err(e) => paths::log(&format!("window: no {size} px icon in the exe: {e}")),
+            }
+        }
+    }
+}
+
 /// F-6: Tao 0.38 rebuilds the native style with `WS_CAPTION` even when the
 /// window is meant to be undecorated, so `set_decorations(false)` alone never
 /// removes the frame. Ask Tauri first (so its own state follows), then put the
@@ -1873,7 +2148,7 @@ fn set_borderless(app: AppHandle, borderless: bool) {
 }
 
 #[tauri::command]
-fn open_in_new_window(path: String) -> Result<(), String> {
+fn open_in_new_window(path: String, disk: Option<String>) -> Result<(), String> {
     let text = path.trim();
     if text.is_empty() || text.starts_with('-') {
         return Err("That is not something the player may open.".into());
@@ -1885,6 +2160,8 @@ fn open_in_new_window(path: String) -> Result<(), String> {
     std::process::Command::new(exe)
         .env("GOOSEPLAYER_NEW_WINDOW", "1")
         .arg(text)
+        // The new window plays the file only from the disk checked here.
+        .args(disk.map(|disk| format!("--disk={disk}")))
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Could not open a second window: {e}"))
@@ -1929,7 +2206,7 @@ pub fn system32_exe(name: &str) -> PathBuf {
     PathBuf::from(r"C:\Windows\System32").join(name)
 }
 
-#[tauri::command]
+#[cfg(not(test))]
 fn shutdown_pc(seconds: u64) -> Result<(), String> {
     let secs = seconds.clamp(5, 600).to_string();
     std::process::Command::new(system32_exe("shutdown.exe"))
@@ -1941,15 +2218,28 @@ fn shutdown_pc(seconds: u64) -> Result<(), String> {
 
 #[tauri::command]
 fn cancel_shutdown() -> Result<(), String> {
-    std::process::Command::new(system32_exe("shutdown.exe"))
+    #[cfg(test)]
+    panic!("unexpected OS cancellation in test");
+    #[cfg(not(test))]
+    {
+        std::process::Command::new(system32_exe("shutdown.exe"))
         .arg("/a")
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("Could not cancel the shutdown: {e}"))
+    }
 }
 
 #[tauri::command]
 fn quit_app(app: AppHandle) {
+    #[cfg(test)]
+    { let _ = app; panic!("unexpected exit in test"); }
+    #[cfg(not(test))]
+    quit_now(app);
+}
+
+#[cfg(not(test))]
+fn quit_now(app: AppHandle) {
     engine::save_resume_now(&app);
     engine::save_window_state(&app);
     {
@@ -2001,6 +2291,13 @@ fn reveal_path(path: String) -> Result<(), String> {
         .map_err(|e| format!("Could not open the folder: {e}"))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod library_folders_tests;
+#[cfg(test)]
+mod library_volume_tests;
+#[cfg(test)]
+mod disk_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2753,6 +3050,8 @@ pub fn run(single_instance: bool) {
             youtube::start(app.handle().clone());
 
             if let Some(window) = app.get_window("main") {
+                #[cfg(target_os = "windows")]
+                use_native_icon_sizes(&window);
                 let monitors: Vec<windowing::Rect> = window
                     .available_monitors()
                     .map(|list| {
@@ -2830,6 +3129,11 @@ pub fn run(single_instance: bool) {
             library_sources,
             library_open_scan_due,
             library_add_source,
+            library_track_folder,
+            library_offline_sources,
+            disk::source_disks,
+            disk::source_lost,
+            disk::legacy_resume,
             library_remove_source,
             library_scan,
             library_list,
@@ -2890,7 +3194,6 @@ pub fn run(single_instance: bool) {
             reveal_path,
             open_in_new_window,
             open_external,
-            shutdown_pc,
             cancel_shutdown,
             history::history_record,
             history::history_recent,
@@ -2900,6 +3203,7 @@ pub fn run(single_instance: bool) {
             history::history_clear,
             history::history_clear_one,
             history::history_clear_in_progress,
+            history::history_remove_recent,
             history::queue_get,
             history::queue_set,
             history::queue_reorder_cmd,
@@ -2913,6 +3217,9 @@ pub fn run(single_instance: bool) {
             mpv_guard::mpv_set_property,
             mpv_guard::mpv_get_property,
             mpv_guard::mpv_load,
+            completion::playback_state,
+            completion::playback_intent,
+            completion::completion_action,
             youtube::youtube_open,
             youtube::youtube_open_waiting,
             youtube::youtube_close,
