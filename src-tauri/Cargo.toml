@@ -1,6 +1,6 @@
 [package]
 name = "gooseplayer"
-version = "0.8.2"
+version = "0.8.3"
 description = "GoosePlayer - a clean daily media player"
 authors = ["GoosePlayer contributors"]
 edition = "2021"

@@ -1,9 +1,8 @@
-//! C1 — hover thumbnails.
+//! C1 — timeline and queue thumbnails.
 //!
 //! A second libmpv instance runs headless (`vo=image`) on its own label, so it
-//! never touches the playback window. One frame is decoded at the requested
-//! time and written as a JPEG by the image video output; that file is copied
-//! into the cache and returned as a data URL for the timeline bubble.
+//! never touches the playback window. The image video output writes a JPEG
+//! at the requested time, with a second, tone-mapped render for HDR sources.
 //!
 //! The plugin's `init` deadlocks on Tauri's async command thread, so — exactly
 //! like the main engine — the instance is created on a dedicated thread that
@@ -28,7 +27,9 @@ static FAILED: AtomicBool = AtomicBool::new(false);
 static SESSION: Mutex<()> = Mutex::new(());
 
 fn out_dir() -> PathBuf {
-    paths::ensure_data_dir().join("thumb-frames")
+    // Each window runs in a separate process. A redraw must never pick up
+    // the first frame from a different window.
+    paths::ensure_data_dir().join("thumb-frames").join(std::process::id().to_string())
 }
 
 fn cache_dir() -> PathBuf {
@@ -50,7 +51,10 @@ fn config_for(
         "vo-image-outdir": dir.to_string_lossy(),
         "audio": "no",
         "keep-open": "yes",
-        "frames": "1",
+        // With frames=1 mpv can unload the source before we read its gamma.
+        // Pause at the first frame and allow one redraw for HDR.
+        "pause": "yes",
+        "frames": "2",
         "hwdec": "no",
         "ytdl": "no",
         "sub-auto": "no",
@@ -79,7 +83,7 @@ fn config_for(
 /// Refuse anything that is not a plain local path before mpv sees it.
 /// A source that is empty, carries a `://` separator, or begins with a URL
 /// scheme (e.g. `https:`, `rtsp:`, `file:`) is not allowed: this engine only
-/// ever decodes the local file the main player already accepted.
+/// ever decodes local files.
 fn local_source(source: &str) -> Result<(), String> {
     if source.trim().is_empty() {
         return Err("A local file is required for a thumbnail.".to_string());
@@ -225,7 +229,8 @@ fn cache_name_for(source: &str, seconds: f64, size: u64, modified_ms: u64) -> St
         hash ^= *byte as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    format!("{hash:016x}.jpg")
+    // Previous versions could cache a different video's tone mapping.
+    format!("v2-{hash:016x}.jpg")
 }
 
 fn newest_frame(dir: &Path) -> Option<PathBuf> {
@@ -244,15 +249,15 @@ fn newest_frame(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
-fn clear_frames(dir: &Path) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.to_lowercase().ends_with(".jpg") {
-                let _ = std::fs::remove_file(entry.path());
-            }
+fn clear_frames(dir: &Path) -> Result<(), String> {
+    let error = |e| format!("Could not clear the previous thumbnail: {e}");
+    for entry in std::fs::read_dir(dir).map_err(error)? {
+        let entry = entry.map_err(error)?;
+        if entry.file_name().to_string_lossy().to_lowercase().ends_with(".jpg") {
+            std::fs::remove_file(entry.path()).map_err(error)?;
         }
     }
+    Ok(())
 }
 
 fn wait_for_frame(app: &AppHandle, dir: &Path) -> Option<PathBuf> {
@@ -272,7 +277,44 @@ fn wait_for_frame(app: &AppHandle, dir: &Path) -> Option<PathBuf> {
             .get_property("time-pos".to_string(), "double".to_string(), LABEL);
         std::thread::sleep(Duration::from_millis(60));
     }
-    newest_frame(dir)
+    None
+}
+
+fn tone_map_filter(gamma: &str) -> Option<String> {
+    matches!(gamma, "pq" | "hlg").then(|| format!("lavfi=[{}]", crate::export::HDR_CHAIN))
+}
+
+fn render_frame(app: &AppHandle, dir: &Path, source: &str) -> Result<PathBuf, String> {
+    let set_filter = |filter: String| {
+        app.mpv()
+            .set_property("vf", &serde_json::Value::String(filter), LABEL)
+            .map_err(|e| format!("The thumbnail engine refused the picture filter: {e}"))
+    };
+    let wait = || wait_for_frame(app, dir).ok_or("The thumbnail engine did not produce a frame.");
+
+    set_filter(String::new())?;
+    clear_frames(dir)?;
+    app.mpv()
+        .command(
+            "loadfile",
+            &vec![serde_json::json!(source), serde_json::json!("replace")],
+            LABEL,
+        )
+        .map_err(|e| format!("The thumbnail engine refused the file: {e}"))?;
+    let frame = wait()?;
+    // The queue can contain a mix of SDR and HDR while the main player
+    // is idle or showing an unrelated file. Read this decoder's own frame.
+    let gamma = app.mpv()
+        .get_property("video-params/gamma".into(), "string".into(), LABEL)
+        .map_err(|e| format!("Could not read the thumbnail's transfer function: {e}"))?;
+    if let Some(filter) = tone_map_filter(gamma.as_str().unwrap_or_default()) {
+        // Changing vf while paused redraws the same frame. If this fails,
+        // never cache the uncorrected JPEG as the final result.
+        clear_frames(dir)?;
+        set_filter(filter)?;
+        return Ok(wait()?);
+    }
+    Ok(frame)
 }
 
 /// Grab one frame. Returns the cached JPEG as a base64 data URL.
@@ -287,7 +329,6 @@ pub fn grab(app: &AppHandle, source: &str, seconds: f64) -> Result<String, Strin
         }
     }
     let dir = out_dir();
-    clear_frames(&dir);
     let time = seconds.max(0.0);
     // `start` is a per-file option: setting it first makes the next load seek
     // before the first frame, which avoids the loadfile options argument the
@@ -299,29 +340,16 @@ pub fn grab(app: &AppHandle, source: &str, seconds: f64) -> Result<String, Strin
             LABEL,
         )
         .map_err(|e| format!("The thumbnail engine refused the start time: {e}"))?;
-    // The bubble shows the film that plays, so the player knows whether it is HDR.
-    let filter = if crate::export::source_is_hdr(app) {
-        format!("lavfi=[{}]", crate::export::HDR_CHAIN)
-    } else {
-        String::new()
-    };
+    let rendered = render_frame(app, &dir, source);
+    // Release the paused file on both success and error before the next
+    // request changes vf, which could otherwise redraw this file.
     app.mpv()
-        .set_property("vf", &serde_json::Value::String(filter), LABEL)
-        .map_err(|e| format!("The thumbnail engine refused the picture filter: {e}"))?;
-    app.mpv()
-        .command(
-            "loadfile",
-            &vec![
-                serde_json::Value::String(source.to_string()),
-                serde_json::Value::String("replace".to_string()),
-            ],
-            LABEL,
-        )
-        .map_err(|e| format!("The thumbnail engine refused the file: {e}"))?;
-    let frame = wait_for_frame(app, &dir).ok_or_else(|| "The thumbnail engine did not produce a frame.".to_string())?;
+        .command("stop", &Vec::new(), LABEL)
+        .map_err(|e| format!("Could not stop the thumbnail engine: {e}"))?;
+    let frame = rendered?;
     std::fs::create_dir_all(cache_dir()).map_err(|e| e.to_string())?;
     std::fs::copy(&frame, &target).map_err(|e| format!("Could not cache the thumbnail: {e}"))?;
-    clear_frames(&dir);
+    let _ = clear_frames(&dir);
     let bytes = std::fs::read(&target).map_err(|e| format!("Could not read the thumbnail: {e}"))?;
     Ok(data_url(&bytes))
 }
@@ -393,6 +421,32 @@ mod tests {
         assert_ne!(a, c, "21s is the next bucket");
         assert_ne!(a, d, "another file is another key");
         assert!(a.ends_with(".jpg"));
+        assert!(a.starts_with("v2-"), "invalidate frames generated using the main player's HDR state");
+    }
+
+    #[test]
+    fn tone_mapping_does_not_follow_the_previous_file() {
+        for gamma in ["pq", "bt.1886", "hlg", "srgb", "auto"] {
+            let filter = tone_map_filter(gamma);
+            if matches!(gamma, "pq" | "hlg") {
+                assert_eq!(filter, Some(format!("lavfi=[{}]", crate::export::HDR_CHAIN)));
+            } else {
+                assert_eq!(filter, None);
+            }
+        }
+    }
+
+    #[test]
+    fn hdr_redraw_cannot_reuse_the_first_jpeg() {
+        let dir = std::env::temp_dir().join(format!("goose-thumbs-redraw-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("00000001.jpg"), b"uncorrected").unwrap();
+        clear_frames(&dir).unwrap();
+        assert!(newest_frame(&dir).is_none());
+        let corrected = dir.join("00000002.jpg");
+        std::fs::write(&corrected, b"corrected").unwrap();
+        assert_eq!(newest_frame(&dir), Some(corrected));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -402,7 +456,8 @@ mod tests {
         let config = config_for(&dir, false).expect("valid start options");
         assert_eq!(config.initial_options.get("vo"), Some(&serde_json::json!("image")));
         assert_eq!(config.initial_options.get("audio"), Some(&serde_json::json!("no")));
-        assert_eq!(config.initial_options.get("frames"), Some(&serde_json::json!("1")));
+        assert_eq!(config.initial_options.get("pause"), Some(&serde_json::json!("yes")));
+        assert_eq!(config.initial_options.get("frames"), Some(&serde_json::json!("2")));
         assert_eq!(config.initial_options.get("hwdec"), Some(&serde_json::json!("no")));
         assert!(
             !config.initial_options.contains_key("ao"),

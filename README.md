@@ -9,7 +9,7 @@
 
 GoosePlayer is a Windows desktop media player for local video and audio, with a compact interface built around a playback dock. It combines the `libmpv` playback engine with a native YouTube view and tools for managing a personal video collection.
 
-> **Release 0.8.2:** GoosePlayer 0.8.2 is available as an unsigned x64 NSIS installer for Windows; see [Current availability](#current-availability).
+> **GoosePlayer 0.8.3** adds queue previews and remembers subtitle choices. See the [release notes](RELEASE_NOTES_0.8.3.md).
 
 ## Screenshots
 
@@ -25,8 +25,8 @@ The screenshots show GoosePlayer 0.8.0 on Windows 11. The film in the second one
 - Use a floating playback dock, keyboard shortcuts, a command palette, and quick settings.
 - Open links in the embedded YouTube view or resolve supported media links for playback.
 - Browse folders and network sources, including DLNA, and organize videos in a library with TMDB metadata matching.
-- Keep a play queue, recent history, and playback resume progress.
-- Load and find subtitles, adjust subtitle timing and appearance, and use picture-subtitle OCR tools.
+- Preview and reorder videos in the play queue, browse recent history, and resume playback.
+- Choose a subtitle track or turn subtitles off for each local video. Adjust timing and appearance, search for subtitles, and use picture-subtitle OCR tools.
 - Capture screenshots and export clips from local media.
 - Use optional picture upscaling and sharpening presets.
 
@@ -43,7 +43,7 @@ GoosePlayer 0.8.0 was tested on 64-bit Windows 11. Other versions of Windows are
 
 ## Current availability
 
-GoosePlayer 0.8.2 is available as an x64 NSIS installer for Windows (`GoosePlayer_0.8.2_x64-setup.exe`) on the [GitHub Releases page](https://github.com/WheresJohan/GoosePlayer/releases).
+Find the Windows x64 installer for each published version on the [GitHub Releases page](https://github.com/WheresJohan/GoosePlayer/releases).
 
 **Windows installer notice:** This installer is unsigned (it has no Windows Authenticode signature). Windows may show an unknown publisher or a SmartScreen warning. Download and install at your own risk.
 

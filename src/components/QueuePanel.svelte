@@ -6,7 +6,8 @@
    * player's own queue, so the next video, the end-of-file countdown and
    * Save/Load all act on the same list.
    */
-  import { onMount } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
+  import { api } from "../lib/api";
   import { player } from "../lib/player.svelte";
   import { queueStore } from "../lib/queueStore";
   import { isYouTubeWatchUrl } from "../lib/queue";
@@ -30,11 +31,59 @@
   // player adapter) back and surfaces its error here.
   let storeError = $state("");
 
+  let entries = $state.raw(queueStore.state.entries);
   onMount(() =>
     queueStore.subscribe((state) => {
+      // A direct-open queue may be mirrored by the first edit. Capture its
+      // new occurrence ID before the store emits the subsequent move.
+      if (focused && focused.uid === undefined) {
+        const entry = state.entries[focused.index];
+        if (entry && entry.source === player.queue[focused.index]?.path) focused.uid = entry.uid;
+      }
+      entries = state.entries;
       storeError = state.error ?? "";
     }),
   );
+
+  // The thumbnail engine serves one frame at a time. Skip rows scrolled
+  // away before their turn and share results across duplicate occurrences.
+  const frames = new Map<string, string>();
+  let pending = Promise.resolve();
+
+  // Match playback's disk checks without showing a warning for every offline row.
+  async function canPreview(item: QueueItem) {
+    if (item.kind === "library") return (await api.libraryOfflineSources(item.path)).length === 0;
+    if (item.kind?.startsWith("disk:")) return player.onSameDisk(item.path, item.kind.slice(5));
+    return true;
+  }
+
+  function preview(node: HTMLImageElement, item: QueueItem) {
+    if (kindLabel(item) !== "Video" || typeof IntersectionObserver === "undefined") return;
+    const key = JSON.stringify([item.path, item.kind]);
+    let visible = false;
+    const observer = new IntersectionObserver(([entry]) => {
+      visible = entry.isIntersecting;
+      if (!visible) return;
+      pending = pending.then(async () => {
+        if (!visible || !(await canPreview(item))) return;
+        let url = frames.get(key);
+        if (url === undefined) {
+          if (!visible) return;
+          url = await api.thumbAt(item.path, (item.duration || 10) * 0.1);
+          // A drive can change while the thumbnail engine is busy.
+          if (!(await canPreview(item))) return;
+          frames.set(key, url);
+          if (frames.size > 100) frames.delete(frames.keys().next().value!);
+        }
+        if (visible && url) {
+          node.src = url;
+          observer.disconnect();
+        }
+      }).catch(() => undefined);
+    });
+    observer.observe(node);
+    return { destroy() { visible = false; observer.disconnect(); } };
+  }
 
   function kindLabel(item: QueueItem): string {
     if (item.kind === "yt" || isYouTubeWatchUrl(item.path)) return "YouTube";
@@ -48,68 +97,221 @@
     else void player.playQueueIndex(index);
   }
 
-  // A move or removal rebuilds the rows, so the focused button disappears and
-  // the keyboard would leave the dialog. Give the focus back to the same item,
-  // or to the row that took its place.
+  // The sheet owns scrolling. A fixed stride includes the 4px gap and
+  // reserves space for a second line of buttons in narrow windows.
+  const overscan = 4;
   let listEl = $state<HTMLUListElement | null>(null);
-  let focused: { path: string; index: number; button: number } | null = null;
+  let sheet: HTMLElement | null = null;
+  let actions: HTMLDivElement;
+  let stride = $state(54);
+  let first = $state(0);
+  let page = $state(10);
+  let focused = $state<{ uid?: number; index: number; button: number } | null>(null);
+  let drag = $state.raw<{ id: number; from: number; y: number; uid?: number; queue: QueueItem[] } | null>(null);
+  let destination = $state(-1);
+  let edgeFrame = 0;
+
+  const focusIndex = $derived.by(() => {
+    if (!focused) return -1;
+    const { uid, index } = focused;
+    const at = uid === undefined ? -1 : entries.findIndex(entry => entry.uid === uid);
+    return at >= 0 ? at : Math.min(index, player.queue.length - 1);
+  });
+
+  // Only allocate temporary tokens for rendered rows awaiting store hydration.
+  function occurrence(index: number) {
+    const item = player.queue[index];
+    const entry = entries[index];
+    return item && entries.length === player.queue.length && entry?.source === item.path && entry.title === item.name
+      ? entry.uid : undefined;
+  }
+  const pendingKeys = new WeakMap<QueueItem[], Map<number, object>>();
+  function rowKey(index: number) {
+    const uid = occurrence(index);
+    if (uid !== undefined) return uid;
+    let keys = pendingKeys.get(player.queue);
+    if (!keys) {
+      keys = new Map();
+      pendingKeys.set(player.queue, keys);
+    }
+    if (!keys.has(index)) keys.set(index, {});
+    return keys.get(index)!;
+  }
+
+  const mounted = $derived.by(() => {
+    const count = player.queue.length;
+    const start = Math.max(0, Math.min(first, count - page) - overscan);
+    const end = Math.min(count, first + page + overscan + 1);
+    const indices = Array.from({ length: end - start }, (_, i) => start + i);
+    // Keep native focus and pointer capture even when their rows leave view.
+    for (const i of [focusIndex, drag?.from ?? -1]) {
+      if (i >= 0 && i < count && !indices.includes(i)) indices.push(i);
+    }
+    return indices.sort((a, b) => a - b);
+  });
+
+  function measure() {
+    if (!sheet || !listEl) return;
+    const offset = sheet.getBoundingClientRect().top - listEl.getBoundingClientRect().top;
+    first = Math.max(0, Math.floor(offset / stride));
+    page = Math.max(1, Math.ceil(sheet.clientHeight / stride));
+  }
+
+  function reveal(index: number) {
+    if (!sheet || !listEl || index < 0) return;
+    const top = listEl.getBoundingClientRect().top - sheet.getBoundingClientRect().top + index * stride;
+    const inset = actions.offsetHeight + 8;
+    if (top < inset || top + stride > sheet.clientHeight) {
+      sheet.scrollTop += top - (inset + sheet.clientHeight - stride) / 2;
+    }
+    measure();
+  }
+
+  // Follow a newly playing occurrence, but don't jump back on reorder
+  // or Shuffle when the same video is still playing.
+  const playing = $derived(entries[player.queueIndex]?.uid);
+  $effect(() => {
+    if (playing !== undefined && listEl) {
+      void tick().then(() => reveal(player.queueIndex));
+    }
+  });
+
+  function viewport(node: HTMLUListElement) {
+    sheet = node.closest<HTMLElement>(".sheet");
+    if (!sheet) return;
+    const resize = () => {
+      const next = window.matchMedia("(max-width: 520px)").matches ? 88 : 54;
+      if (stride !== next && sheet) {
+        const anchor = first;
+        stride = next;
+        void tick().then(() => reveal(anchor));
+      }
+      measure();
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(sheet);
+    sheet.addEventListener("scroll", measure);
+    resize();
+    if (playing === undefined) void tick().then(() => reveal(player.queueIndex));
+    return { destroy() {
+      observer.disconnect();
+      sheet?.removeEventListener("scroll", measure);
+      sheet = null;
+      if (edgeFrame) cancelAnimationFrame(edgeFrame);
+      edgeFrame = 0;
+      destination = -1;
+      drag = null;
+    } };
+  }
 
   function rememberFocus(event: FocusEvent) {
     const row = (event.target as HTMLElement).closest<HTMLElement>("[data-index]");
-    if (!row) return;
+    if (!row) { focused = null; return; }
     const index = Number(row.dataset.index);
     const button = Array.from(row.querySelectorAll("button")).indexOf(event.target as HTMLButtonElement);
-    focused = { path: player.queue[index].path, index, button };
+    focused = { uid: occurrence(index), index, button };
+  }
+
+  async function focusRow(index: number, button = 0) {
+    if (index < 0 || index >= player.queue.length) return;
+    reveal(index);
+    await tick();
+    const row = listEl?.querySelector(`[data-index="${index}"]`);
+    const buttons = row?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)");
+    if (!buttons?.length) return;
+    const preferred = row?.querySelectorAll("button")[button];
+    (preferred && !preferred.disabled ? preferred : buttons[button < 0 ? buttons.length - 1 : 0])?.focus();
   }
 
   $effect(() => {
-    const paths = player.queue.map((item) => item.path);
-    if (!focused || !listEl || document.activeElement !== document.body) return;
-    const { path, index, button } = focused;
-    // The nearest one: a file can be queued twice.
-    const same = paths.flatMap((other, at) => (other === path ? [at] : []));
-    same.sort((a, b) => Math.abs(a - index) - Math.abs(b - index));
-    const row = listEl.querySelector(`[data-index="${same[0] ?? Math.min(index, paths.length - 1)}"]`);
-    const buttons = Array.from(row?.querySelectorAll("button") ?? []);
-    const target = buttons[button]?.disabled === false ? buttons[button] : buttons.find((item) => !item.disabled);
-    (target ?? listEl).focus({ preventScroll: true });
+    const at = focusIndex;
+    const old = focused;
+    const uid = at >= 0 ? occurrence(at) : undefined;
+    if (!old || at < 0) return;
+    if (old.index === at && old.uid === uid && document.activeElement !== document.body &&
+        !document.activeElement?.matches(":disabled")) return;
+    if (document.activeElement === document.body || listEl?.contains(document.activeElement)) {
+      untrack(() => void focusRow(at, old.button));
+    }
   });
 
-  function onKeydown(event: KeyboardEvent, index: number) {
-    if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+  function onKeydown(event: KeyboardEvent) {
+    const target = event.target as HTMLElement;
+    const row = target.closest<HTMLElement>("[data-index]");
+    const index = row ? Number(row.dataset.index) : Math.max(0, player.queueIndex);
+    const direction = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+    if (event.altKey && direction && row) {
       event.preventDefault();
-      player.moveQueueIndex(index, event.key === "ArrowUp" ? index - 1 : index + 1);
+      player.moveQueueIndex(index, index + direction);
+      return;
     }
+    if (event.key === "Tab" && row) {
+      const buttons = row.querySelectorAll("button:not(:disabled)");
+      const next = index + (event.shiftKey ? -1 : 1);
+      if (buttons[event.shiftKey ? 0 : buttons.length - 1] === target && next >= 0 && next < player.queue.length) {
+        event.preventDefault();
+        void focusRow(next, event.shiftKey ? -1 : 0);
+      }
+      return;
+    }
+    let next: number;
+    if (direction) next = row ? index + direction : index;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = player.queue.length - 1;
+    else if (event.key === "PageUp") next = index - page;
+    else if (event.key === "PageDown") next = index + page;
+    else return;
+    event.preventDefault();
+    void focusRow(Math.max(0, Math.min(next, player.queue.length - 1)), row ? focused?.button : 0);
   }
 
-  // Native file handling in WebView2 can consume HTML drops.
-  // Capture internal mouse gestures separately from external files.
-  let drag: { id: number; from: number; y: number; queue: QueueItem[] } | null = null;
-  let destination = $state(-1);
-
+  // The captured row stays mounted. Hit test again on every edge-scroll
+  // frame, including when the pointer is stationary.
   function startMove(event: PointerEvent, from: number) {
     if (drag || event.button !== 0 || event.pointerType !== "mouse" ||
         (event.target as Element).closest("button")) return;
     event.preventDefault();
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-    drag = { id: event.pointerId, from, y: event.clientY, queue: player.queue };
+    drag = { id: event.pointerId, from, y: event.clientY, uid: occurrence(from), queue: player.queue };
   }
 
   function trackMove(event: PointerEvent) {
     if (!drag || event.pointerId !== drag.id) return;
-    const row = document.elementFromPoint(event.clientX, event.clientY)?.closest<HTMLElement>("[data-index]");
-    destination = row && listEl?.contains(row) && Math.abs(event.clientY - drag.y) >= 4
-      ? Number(row.dataset.index) : -1;
+    if (edgeFrame) cancelAnimationFrame(edgeFrame);
+    const { clientX: x, clientY: y } = event;
+    let last = performance.now();
+    function hit(now: number) {
+      if (!drag) return;
+      const bounds = sheet?.getBoundingClientRect();
+      const inside = bounds && x >= bounds.left && x <= bounds.right;
+      const top = actions.getBoundingClientRect().bottom;
+      const point = inside ? Math.max(top + 6, Math.min(y, bounds.bottom - 6)) : y;
+      let row = document.elementFromPoint(x, point)?.closest<HTMLElement>("[data-index]");
+      // A stationary pointer can land in the 4px gap between two rows.
+      if (!row && inside) row = document.elementFromPoint(x, point - 5)?.closest<HTMLElement>("[data-index]");
+      destination = row && listEl?.contains(row) && Math.abs(y - drag.y) >= 4
+        ? Number(row.dataset.index) : -1;
+      if (!inside || !sheet || event.type !== "pointermove" || Math.abs(y - drag.y) < 4) return;
+      const edge = point < top + 42 ? -1 : point > bounds.bottom - 42 ? 1 : 0;
+      if (!edge) return;
+      sheet.scrollTop += edge * Math.max(0, Math.min(40, now - last));
+      last = now;
+      edgeFrame = requestAnimationFrame(hit);
+    }
+    hit(last);
   }
 
   function endMove(event: PointerEvent) {
     if (!drag || event.pointerId !== drag.id) return;
-    const { from, queue } = drag;
+    const { from, uid, queue } = drag;
     if (event.type === "pointerup") trackMove(event);
+    if (edgeFrame) cancelAnimationFrame(edgeFrame);
+    edgeFrame = 0;
     const to = destination;
     drag = null;
     destination = -1;
-    if (event.type === "pointerup" && queue === player.queue && to >= 0 && from !== to) {
+    const same = uid === undefined ? queue === player.queue : uid === entries[from]?.uid;
+    if (event.type === "pointerup" && same && to >= 0 && from !== to) {
       player.moveQueueIndex(from, to);
     }
   }
@@ -184,7 +386,7 @@
     <p class="queue-status error" role="alert">{storeError}</p>
   {/if}
 
-  <div class="button-row" role="group" aria-label="Queue actions">
+  <div class="button-row" bind:this={actions} role="group" aria-label="Queue actions">
     <button
       class="btn small"
       onclick={() => player.patchSettings({ autoplayNext: !player.settings.autoplayNext })}
@@ -199,6 +401,9 @@
       disabled={busy || player.queueIndex < 0 || player.queue.length - player.queueIndex < 3}
       onclick={() => player.shuffleUpcoming()}
     >Shuffle</button>
+    {#if player.queueIndex >= 0 && player.queue.length > page}
+      <button class="btn small" onclick={() => void focusRow(player.queueIndex)}>Go to current</button>
+    {/if}
     {#if player.youtubeOpen && isYouTubeWatchUrl(player.youtubeUrl)}
       <button class="btn small" onclick={() => player.queueCurrentYouTube()}>Add this YouTube video</button>
     {/if}
@@ -225,19 +430,24 @@
       class="queue-list"
       role="listbox"
       aria-label="Queue entries"
+      aria-describedby="queue-hint"
       tabindex="0"
       bind:this={listEl}
       onfocusin={rememberFocus}
-      onkeydown={(event) => {
-        const target = event.target as HTMLElement;
-        const li = target.closest<HTMLElement>("[data-index]");
-        if (li) onKeydown(event, Number(li.dataset.index));
-      }}
+      use:viewport
+      style:height={`${player.queue.length * stride - 4}px`}
+      onkeydown={onKeydown}
     >
-      {#each player.queue as item, index (item.path + "@" + index)}
+      {#each mounted as index (rowKey(index))}
+        {@const item = player.queue[index]}
+        {@const uid = occurrence(index)}
         {@const current = index === player.queueIndex}
         <li
-          id={`queue-item-${index}`}
+          data-uid={uid}
+          style:top={`${index * stride}px`}
+          style:height={`${stride - 4}px`}
+          aria-posinset={index + 1}
+          aria-setsize={player.queue.length}
           class="queue-item"
           class:current
           class:destination={destination === index}
@@ -254,6 +464,11 @@
           oncontextmenu={(event) => openContextMenu(event, item.name, queueMenu(item, index, playAt))}
         >
           <span class="queue-index" aria-hidden="true">{current ? "▶" : index + 1}</span>
+          {#key JSON.stringify([item.path, item.kind])}
+            <span class="preview" aria-hidden="true">
+              <img use:preview={item} alt="" draggable="false" onerror={(event) => event.currentTarget.removeAttribute("src")} />
+            </span>
+          {/key}
           <span class="queue-main">
             <span class="queue-title" title={item.path}>{item.name}</span>
             <span class="queue-sub">
@@ -304,7 +519,7 @@
     {/if}
   {/if}
 
-  <p class="queue-hint">Drag an item to reorder, or focus one and press Alt+↑ / Alt+↓. “Next” plays a video right after this one.</p>
+  <p class="queue-hint" id="queue-hint">Use arrow keys, Page Up, Page Down, Home or End to navigate. Drag an item to reorder, or focus one and press Alt+↑ / Alt+↓. “Next” plays a video right after this one.</p>
 </section>
 
 <style>
@@ -328,15 +543,24 @@
     color: var(--muted);
     font-size: 12px;
   }
+  .button-row {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    background: var(--panel);
+    box-shadow: 0 -14px 0 0 var(--panel), 0 5px 0 0 var(--panel);
+  }
   .queue-list {
     list-style: none;
     margin: 10px 0;
     padding: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
+    position: relative;
+    overflow-anchor: none;
   }
   .queue-item {
+    position: absolute;
+    inset-inline: 0;
+    box-sizing: border-box;
     display: flex;
     align-items: center;
     gap: 9px;
@@ -364,6 +588,33 @@
   }
   .queue-item.current .queue-index {
     color: var(--accent);
+  }
+  .preview {
+    flex: 0 0 64px;
+    height: 36px;
+    border-radius: 5px;
+    overflow: hidden;
+    background: var(--line);
+    position: relative;
+    pointer-events: none;
+  }
+  .preview::before {
+    content: "";
+    position: absolute;
+    inset: 12px 27px;
+    border-left: 10px solid var(--muted);
+    border-block: 6px solid transparent;
+  }
+  .preview img {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .preview img:not([src]) { opacity: 0; }
+  @media (max-width: 520px) {
+    .queue-item { flex-wrap: wrap; }
+    .queue-controls { flex-basis: 100%; justify-content: flex-end; }
   }
   .queue-main {
     flex: 1;

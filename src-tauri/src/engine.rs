@@ -166,6 +166,7 @@ fn mpv_config(
         "volume-max": "200",
         "audio-pitch-correction": "yes",
         "sub-auto": "fuzzy",
+        "reset-on-next-file": "sid",
         "ytdl": "no",
         "osc": "no",
         "osd-level": "0",

@@ -144,6 +144,7 @@ export interface Track {
   codec: string;
   selected: boolean;
   external: boolean;
+  externalPath?: string;
   default: boolean;
   image?: boolean;
   albumart?: boolean;
@@ -277,7 +278,8 @@ export const MEDIA_EXTENSIONS = [
 export const SUBTITLE_EXTENSIONS = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi", "mpl2", "jss"];
 
 export function fileExtension(path: string): string {
-  const clean = path.split("?")[0].split("#")[0];
+  // A literal '#' is legal in a Windows filename, including a subtitle.
+  const clean = path.includes("://") ? path.split(/[?#]/, 1)[0] : path;
   const dot = clean.lastIndexOf(".");
   return dot >= 0 ? clean.slice(dot + 1).toLowerCase() : "";
 }

@@ -140,6 +140,7 @@ export function queueMenu(item: QueueItem, index: number, play: (index: number) 
       },
     ],
     [
+      { label: "To top", disabled: index === 0, run: onItem((at) => player.moveQueueIndex(at, 0)) },
       { label: "Move up", disabled: index === 0, run: onItem((at) => player.moveQueueIndex(at, at - 1)) },
       {
         label: "Move down",

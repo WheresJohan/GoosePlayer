@@ -49,7 +49,9 @@
   async function download(row: OsRow) {
     busy = true;
     try {
+      const source = player.path;
       const answer = await api.osDownload(row.fileId, row.language);
+      await player.rememberAddedSubtitle(source);
       notify(answer.message, { tone: "ok", ms: 6000 });
       message = answer.message;
     } catch (error) {

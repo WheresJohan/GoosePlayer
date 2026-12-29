@@ -52,6 +52,7 @@ import {
   type ChapterKind,
 } from "./chapters";
 import { isPictureSubtitle, subtitleProperties, subtitleTrackToRestore } from "./subtitles";
+import { rememberSubtitle, subtitleChoice, subtitleKey } from "./subtitleMemory";
 import { isLocalMediaPath } from "./timing";
 import { playbackErrorMessage, updateHintFor } from "./errors";
 import { historyApi, type HistoryEntry, type QueueAdd } from "./history";
@@ -243,6 +244,8 @@ class Player {
   private holdPreviousSpeed: number | null = null;
   private cropSamples = 0;
   private cropBoxes: BboxSample[] = [];
+  private subtitleStorageKey = "";
+  private subtitleRevision = 0;
   private subtitleRestore: number | null = null;
   /** A newer file load invalidates an older timing block's remaining writes. */
   private timingToken = 0;
@@ -646,6 +649,7 @@ class Player {
   private async onFileLoaded() {
     if (!this.path) return;
     const session = this.playbackSession;
+    const subtitleRevision = this.subtitleRevision;
     const source = this.path;
     this.loading = false;
     this.endLoadWork();
@@ -683,8 +687,17 @@ class Player {
     this.manualChapterSeek = -1;
     this.announcedSkips.clear();
     this.dismissedAutoSkips.clear();
+    if (isLocalMediaPath(source)) {
+      const disk = await this.diskOf(source);
+      if (!this.sessionCurrent(session, source)) return;
+      this.subtitleStorageKey = subtitleKey(source, disk);
+    }
     await this.refreshTracks();
     if (!this.sessionCurrent(session, source)) return;
+    if (!this.engineLoad?.subtitles?.length && subtitleRevision === this.subtitleRevision) {
+      await this.restoreSubtitle(session);
+      if (!this.sessionCurrent(session, source)) return;
+    }
     // mpv keeps sub-delay/sub-speed across loads, so a fresh file starts from
     // mpv's own values, not the last file's fix; the remembered pair comes
     // back once a subtitle track is actually showing.
@@ -842,6 +855,7 @@ class Player {
     this.stats = null;
     this.abA = null;
     this.abB = null;
+    this.subtitleStorageKey = "";
     this.subtitleRestore = null;
     this.picture.autoCrop = false;
     this.picture.crop = cropForNewFile(this.picture.crop);
@@ -852,11 +866,53 @@ class Player {
     void getCurrentWindow().setTitle("GoosePlayer").catch(() => undefined);
   }
 
+  private async restoreSubtitle(session: number) {
+    const revision = this.subtitleRevision;
+    const choice = await subtitleChoice(this.subtitleStorageKey, this.subtitleTracks,
+      (path, disk) => this.onSameDisk(path, disk));
+    if (session !== this.playbackSession || revision !== this.subtitleRevision) return;
+    if (choice === null || choice === this.selectedSubtitle?.id) return;
+    try {
+      if (typeof choice === "string" && choice !== "no") {
+        await mpv("sub-add", [choice, "select"]);
+      } else {
+        await setProp("sid", choice);
+      }
+      if (session === this.playbackSession && revision === this.subtitleRevision) await this.refreshTracks();
+    } catch {
+      // A removed sidecar or unavailable track leaves mpv's default intact.
+    }
+  }
+
+  private async saveSubtitleChoice(track: Track | null) {
+    const key = this.subtitleStorageKey;
+    if (!key) return;
+    const session = this.playbackSession;
+    const revision = this.subtitleRevision;
+    const disk = track?.external && track.externalPath && isLocalMediaPath(track.externalPath)
+      ? await this.diskOf(track.externalPath) : null;
+    if (session === this.playbackSession && revision === this.subtitleRevision) {
+      rememberSubtitle(key, track, disk);
+    }
+  }
+
+  async rememberAddedSubtitle(source: string) {
+    if (source !== this.path) return;
+    const session = this.playbackSession;
+    const revision = ++this.subtitleRevision;
+    await this.refreshTracks();
+    if (session === this.playbackSession && revision === this.subtitleRevision && this.selectedSubtitle?.external) {
+      await this.saveSubtitleChoice(this.selectedSubtitle);
+    }
+  }
+
   private async refreshTracks() {
+    const session = this.playbackSession;
     const count = (await getProp<number>("track-list/count", "int64")) ?? 0;
     const tracks: Track[] = [];
     for (let index = 0; index < count; index += 1) {
       const prefix = `track-list/${index}`;
+      const external = Boolean(await getProp<boolean>(`${prefix}/external`, "flag"));
       tracks.push({
         id: (await getProp<number>(`${prefix}/id`, "int64")) ?? 0,
         type: (await getProp<string>(`${prefix}/type`, "string")) ?? "",
@@ -864,13 +920,14 @@ class Player {
         lang: (await getProp<string>(`${prefix}/lang`, "string")) ?? "",
         codec: (await getProp<string>(`${prefix}/codec`, "string")) ?? "",
         selected: Boolean(await getProp<boolean>(`${prefix}/selected`, "flag")),
-        external: Boolean(await getProp<boolean>(`${prefix}/external`, "flag")),
+        external,
+        externalPath: external ? await getProp<string>(`${prefix}/external-filename`) ?? undefined : undefined,
         default: Boolean(await getProp<boolean>(`${prefix}/default`, "flag")),
         image: Boolean(await getProp<boolean>(`${prefix}/image`, "flag")),
         albumart: Boolean(await getProp<boolean>(`${prefix}/albumart`, "flag")),
       });
     }
-    this.tracks = tracks;
+    if (session === this.playbackSession) this.tracks = tracks;
   }
 
   private async refreshAudioDevices() {
@@ -1555,6 +1612,7 @@ class Player {
     this.abB = null;
     this.tracks = [];
     this.stats = null;
+    this.subtitleStorageKey = "";
     this.subtitleRestore = null;
     this.cropBoxes = [];
     this.picture.autoCrop = false;
@@ -2392,11 +2450,18 @@ class Player {
   }
 
   async setSubtitleTrack(id: number | "no") {
+    const session = this.playbackSession;
+    const revision = ++this.subtitleRevision;
+    const track = this.subtitleTracks.find(t => t.id === id);
     const ok = await this.writeProp("sid", id === "no" ? "no" : id, async () => {
       await this.refreshTracks();
     });
+    if (session !== this.playbackSession || revision !== this.subtitleRevision) return;
+    if (ok && (id === "no" || track)) await this.saveSubtitleChoice(track ?? null);
     await new Promise((resolve) => setTimeout(resolve, 120));
+    if (session !== this.playbackSession || revision !== this.subtitleRevision) return;
     await this.refreshTracks();
+    if (session !== this.playbackSession || revision !== this.subtitleRevision) return;
     if (ok && id === "no") notify("Subtitles off", { ms: 1000 });
     if (ok && id !== "no") await this.restoreTimingForPair();
   }
@@ -2539,8 +2604,9 @@ class Player {
 
   async addSubtitle(path: string): Promise<boolean> {
     const session = this.playbackSession;
+    const revision = ++this.subtitleRevision;
     await api.flushResume().catch(() => undefined);
-    if (session !== this.playbackSession) return false;
+    if (session !== this.playbackSession || revision !== this.subtitleRevision) return false;
     const before = this.tracks.filter((track) => track.type === "sub").length;
     try {
       await mpv("sub-add", [path, "select"]);
@@ -2557,6 +2623,8 @@ class Player {
       notify("That file is not a subtitle.", { tone: "warn", ms: 3000 });
       return false;
     } else {
+      if (revision === this.subtitleRevision && this.selectedSubtitle) await this.saveSubtitleChoice(this.selectedSubtitle);
+      if (session !== this.playbackSession || revision !== this.subtitleRevision) return true;
       notify(`Subtitle added: ${baseName(path)}`, { ms: 1800 });
       await this.restoreTimingForPair();
       return true;
@@ -3449,6 +3517,7 @@ class Player {
       }).catch(() => this.stopPicturePoll());
     }, 600);
     try {
+      const source = this.path;
       const answer = await api.pictureSubsConvert(
         track.id,
         track.title || track.lang || "Subtitle",
@@ -3461,7 +3530,7 @@ class Player {
         output: answer.path,
       };
       notify(answer.message, { tone: "ok", ms: 8000 });
-      await this.refreshTracks();
+      await this.rememberAddedSubtitle(source);
     } catch (error) {
       this.pictureSubs = {
         running: false,
