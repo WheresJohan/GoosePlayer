@@ -488,7 +488,7 @@
     });
     if (target === "none") return;
     event.preventDefault();
-    const step = wheelStep(event.deltaY);
+    const step = wheelStep(event.deltaY, onTimeline && player.settings.invertTimelineWheel);
     if (target === "volume") void player.changeVolume(step * 5);
     else void player.seekBy(step * 5);
   }

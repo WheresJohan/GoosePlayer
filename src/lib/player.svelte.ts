@@ -52,7 +52,7 @@ import {
   type ChapterKind,
 } from "./chapters";
 import { isPictureSubtitle, subtitleProperties, subtitleTrackToRestore } from "./subtitles";
-import { rememberSubtitle, subtitleChoice, subtitleKey } from "./subtitleMemory";
+import { rememberSubtitle, savedSubtitleLang, subtitleChoice, subtitleKey } from "./subtitleMemory";
 import { isLocalMediaPath } from "./timing";
 import { playbackErrorMessage, updateHintFor } from "./errors";
 import { historyApi, type HistoryEntry, type QueueAdd } from "./history";
@@ -245,6 +245,10 @@ class Player {
   private cropSamples = 0;
   private cropBoxes: BboxSample[] = [];
   private subtitleStorageKey = "";
+  // Only sequential loads inherit intent. Track IDs and paths belong to one file.
+  private subtitleIntent: boolean | null = null;
+  /** Kept when a track without a language tag is picked. */
+  private subtitleLang: string | null = null;
   private subtitleRevision = 0;
   private subtitleRestore: number | null = null;
   /** A newer file load invalidates an older timing block's remaining writes. */
@@ -634,8 +638,11 @@ class Player {
     }
   }
 
+  /** The session is a new file's, but `path` is still the old one. */
+  private pathPending = false;
+
   private sessionCurrent(session: number, source: string): boolean {
-    return session === this.playbackSession && source === this.path;
+    return !this.pathPending && session === this.playbackSession && source === this.path;
   }
 
   private completionNeedsRestart(session: number, source: string): boolean {
@@ -806,7 +813,7 @@ class Player {
     }
     const session = this.playbackSession;
     const { path } = this.queue[next];
-    const start = this.playIndex(next);
+    const start = this.playSequential(next);
     const request = this.playRequest;
     await start;
     // A start that was let through has a new session; a newer one, a new request.
@@ -833,6 +840,7 @@ class Player {
     this.requestedSeek = null;
     this.explicitSeek = null;
     this.path = "";
+    this.pathPending = false;
     this.name = "";
     this.title = "";
     this.live = false;
@@ -856,6 +864,8 @@ class Player {
     this.abA = null;
     this.abB = null;
     this.subtitleStorageKey = "";
+    this.subtitleIntent = null;
+    this.subtitleLang = null;
     this.subtitleRestore = null;
     this.picture.autoCrop = false;
     this.picture.crop = cropForNewFile(this.picture.crop);
@@ -868,23 +878,71 @@ class Player {
 
   private async restoreSubtitle(session: number) {
     const revision = this.subtitleRevision;
-    const choice = await subtitleChoice(this.subtitleStorageKey, this.subtitleTracks,
+    let choice = await subtitleChoice(this.subtitleStorageKey, this.subtitleTracks,
       (path, disk) => this.onSameDisk(path, disk));
     if (session !== this.playbackSession || revision !== this.subtitleRevision) return;
-    if (choice === null || choice === this.selectedSubtitle?.id) return;
-    try {
-      if (typeof choice === "string" && choice !== "no") {
-        await mpv("sub-add", [choice, "select"]);
-      } else {
-        await setProp("sid", choice);
+    // The live values include a change made while this file was still loading.
+    const intent = this.engineLoad ? this.subtitleIntent : null;
+    let saved = intent !== false && choice !== null;
+    if (intent === false) choice = "no";
+    if (intent) {
+      const match = this.carriedTrack(choice);
+      if (match || choice === null || choice === "no") {
+        saved = false;
+        choice = subtitleTrackToRestore((match ?? this.selectedSubtitle)?.id ?? null, this.subtitleTracks);
       }
-      if (session === this.playbackSession && revision === this.subtitleRevision) await this.refreshTracks();
+    }
+    if (choice === null) return;
+    const listed = this.subtitleTracks.find((track) => track.id === choice);
+    const sidecar = typeof choice === "string" && choice !== "no";
+    const write = choice !== (this.selectedSubtitle?.id ?? "no");
+    try {
+      if (sidecar) await mpv("sub-add", [choice, "select"]);
+      else if (write) await setProp("sid", choice);
+      if (session !== this.playbackSession || revision !== this.subtitleRevision) return;
+      if (saved) {
+        // Chosen by the user for this file earlier, so it counts as a pick.
+        this.subtitleIntent = choice !== "no";
+        this.subtitleLang ||= listed?.lang || null;
+      }
+      if (!write) return;
+      await this.refreshTracks();
+      if (session !== this.playbackSession || revision !== this.subtitleRevision) return;
+      // mpv tells the language of a sidecar only once it is added.
+      if (sidecar && this.selectedSubtitle?.external) this.subtitleLang ||= this.selectedSubtitle.lang || null;
     } catch {
-      // A removed sidecar or unavailable track leaves mpv's default intact.
+      // A removed sidecar or unavailable track leaves mpv's default intact,
+      // but a removed sidecar must not cost the carried language.
+      if (!sidecar || !intent || session !== this.playbackSession || revision !== this.subtitleRevision) return;
+      const match = this.carriedTrack(null);
+      if (!match || match.selected) return;
+      await setProp("sid", match.id).catch(() => undefined);
+      await this.refreshTracks(session);
     }
   }
 
-  private async saveSubtitleChoice(track: Track | null) {
+  /** The carried language beats this file's saved choice, unless that has it too. */
+  private carriedTrack(choice: number | string | null): Track | undefined {
+    const lang = this.subtitleLang;
+    // mpv has not listed a sidecar that is still a path.
+    if (!lang || (typeof choice === "string" && savedSubtitleLang(this.subtitleStorageKey) === lang)) return undefined;
+    const matches = this.subtitleTracks.filter((track) => track.lang === lang);
+    return matches.find((track) => track.id === choice) ?? matches.find((track) => track.selected) ?? matches[0];
+  }
+
+  /** What the next file inherits; a visible track counts when nothing was chosen.
+   * Its language does not: only one picked, now or earlier for its file, may
+   * overrule mpv's own selection. */
+  private subtitleCarry() {
+    return {
+      intent: this.subtitleIntent ?? (this.selectedSubtitle ? true : null),
+      lang: this.subtitleLang,
+    };
+  }
+
+  private async saveSubtitleChoice(track: Track | null, picked = true) {
+    this.subtitleIntent = !!track;
+    if (track?.lang && picked) this.subtitleLang = track.lang;
     const key = this.subtitleStorageKey;
     if (!key) return;
     const session = this.playbackSession;
@@ -897,17 +955,20 @@ class Player {
   }
 
   async rememberAddedSubtitle(source: string) {
-    if (source !== this.path) return;
     const session = this.playbackSession;
+    if (!this.sessionCurrent(session, source)) return;
     const revision = ++this.subtitleRevision;
-    await this.refreshTracks();
-    if (session === this.playbackSession && revision === this.subtitleRevision && this.selectedSubtitle?.external) {
-      await this.saveSubtitleChoice(this.selectedSubtitle);
+    const added = (await this.refreshTracks()).find((track) => track.type === "sub" && track.selected);
+    if (session === this.playbackSession && revision === this.subtitleRevision && added?.external) {
+      await this.saveSubtitleChoice(added);
     }
   }
 
-  private async refreshTracks() {
-    const session = this.playbackSession;
+  /** `session` is the caller's: mpv may still list the old file's tracks, and
+   * does so until the new file has loaded. Returns what mpv listed either way. */
+  private async refreshTracks(session = this.playbackSession): Promise<Track[]> {
+    const source = this.path;
+    const loaded = !this.loading;
     const count = (await getProp<number>("track-list/count", "int64")) ?? 0;
     const tracks: Track[] = [];
     for (let index = 0; index < count; index += 1) {
@@ -927,7 +988,8 @@ class Player {
         albumart: Boolean(await getProp<boolean>(`${prefix}/albumart`, "flag")),
       });
     }
-    if (session === this.playbackSession) this.tracks = tracks;
+    if (loaded && !this.loading && this.sessionCurrent(session, source)) this.tracks = tracks;
+    return tracks;
   }
 
   private async refreshAudioDevices() {
@@ -1013,7 +1075,7 @@ class Player {
     }
     const target = nextIndex(this.queueState, true);
     if (target !== null) {
-      await this.playIndex(target);
+      await this.playSequential(target);
       return;
     }
     void this.refreshHistory();
@@ -1541,15 +1603,19 @@ class Player {
     return await this.playIndex(plan.index, null, checked, subtitles);
   }
 
-  /** `opened` is the notice of a link that is being opened already; a link
-   * from the queue gets its own here. */
-  private async playIndex(index: number, opened: number | null = null, checked = false, subtitles: string[] = []): Promise<boolean> {
-    const item = this.queue[index];
-    if (!item) return false;
-    return this.planReplacement(() => this.planIndex(item, index, opened, checked, subtitles));
+  private playSequential(index: number) {
+    return this.playIndex(index, null, false, [], true);
   }
 
-  private async planIndex(item: QueueItem, index: number, opened: number | null, checked: boolean, subtitles: string[]) {
+  /** `opened` is the notice of a link that is being opened already; a link
+   * from the queue gets its own here. */
+  private async playIndex(index: number, opened: number | null = null, checked = false, subtitles: string[] = [], sequential = false): Promise<boolean> {
+    const item = this.queue[index];
+    if (!item) return false;
+    return this.planReplacement(() => this.planIndex(item, index, opened, checked, subtitles, sequential));
+  }
+
+  private async planIndex(item: QueueItem, index: number, opened: number | null, checked: boolean, subtitles: string[], sequential: boolean) {
     const request = ++this.playRequest;
     if (!checked && (item.kind === "library" || item.kind?.startsWith("disk:"))) {
       const session = this.playbackSession;
@@ -1566,17 +1632,27 @@ class Player {
     this.endLoadWork();
     const work = opened ?? (isStreamUrl(item.path) ? beginLinkWork() : null);
     try {
-      return await this.playItem(item, index, work, subtitles);
+      return await this.playItem(item, index, work, subtitles, sequential);
     } finally {
       if (work !== null && work !== opened && this.loadWork !== work) endLinkWork(work);
     }
   }
 
-  private async playItem(item: QueueItem, index: number, work: number | null, subtitles: string[]): Promise<boolean> {
+  private async playItem(item: QueueItem, index: number, work: number | null, subtitles: string[], sequential: boolean): Promise<boolean> {
+    const carry = sequential ? this.subtitleCarry() : null;
+    this.subtitleIntent = carry?.intent ?? null;
+    this.subtitleLang = carry?.lang ?? null;
+    // A switch from before a direct open has no say in what follows it.
+    if (!sequential) this.subtitleRevision += 1;
+    // Another Next before this file loads must not inherit from the old tracks,
+    // and an Off picked now is not a choice for the old file.
+    this.tracks = [];
+    this.subtitleStorageKey = "";
     // Switching playback starts a new session before any await: the old
     // resume notice and its saved action can no longer touch this file.
     const revision = queueStore.queueRevision;
     const session = ++this.playbackSession;
+    this.pathPending = true;
     this.planning = null;
     const load = this.engineLoad = { session, attempt: ++this.nextAttempt, subtitles };
     this.ytJob = null;
@@ -1596,6 +1672,7 @@ class Player {
     this.queueIndex = index;
     queueStore.setCurrentIndex(index);
     this.path = item.path;
+    this.pathPending = false;
     this.name = item.name;
     this.title = item.name;
     this.hasFile = true;
@@ -1612,7 +1689,6 @@ class Player {
     this.abB = null;
     this.tracks = [];
     this.stats = null;
-    this.subtitleStorageKey = "";
     this.subtitleRestore = null;
     this.cropBoxes = [];
     this.picture.autoCrop = false;
@@ -2166,7 +2242,7 @@ class Player {
       notify("This is the last file in the folder.", { ms: 1800 });
       return;
     }
-    await this.playIndex(target);
+    await this.playSequential(target);
   }
 
   async prevFile() {
@@ -2179,12 +2255,12 @@ class Player {
       notify("This is the first file in the folder.", { ms: 1800 });
       return;
     }
-    await this.playIndex(target);
+    await this.playSequential(target);
   }
 
   async playNextNow() {
     const target = nextIndex(this.queueState, false);
-    if (target !== null) await this.playIndex(target);
+    if (target !== null) await this.playSequential(target);
   }
 
   /** Play the queue entry at this position (the queue panel's Play button). */
@@ -2437,27 +2513,69 @@ class Player {
 
   async toggleSubtitles() {
     if (this.selectedSubtitle) {
-      this.subtitleRestore = this.selectedSubtitle.id;
       await this.setSubtitleTrack("no");
       return;
     }
-    const target = subtitleTrackToRestore(this.subtitleRestore, this.subtitleTracks);
+    let wanted = this.subtitleTracks.find((track) => track.id === this.subtitleRestore);
+    let picked = false;
+    if (!wanted) {
+      // A carried Off left this file's saved choice unused.
+      const session = this.playbackSession;
+      let revision = this.subtitleRevision;
+      const stale = () => session !== this.playbackSession || revision !== this.subtitleRevision;
+      const choice = await subtitleChoice(this.subtitleStorageKey, this.subtitleTracks,
+        (path, disk) => this.onSameDisk(path, disk));
+      if (stale()) return;
+      wanted = this.carriedTrack(choice);
+      if (!wanted && typeof choice === "string" && choice !== "no") {
+        revision = ++this.subtitleRevision;
+        const intent = this.subtitleIntent;
+        // Set before the write, so a Next during it still carries this choice.
+        this.subtitleIntent = true;
+        const added = await mpv("sub-add", [choice, "select"]).then(() => true, () => false);
+        if (!added && revision === this.subtitleRevision) this.subtitleIntent = intent;
+        if (stale()) return;
+        const listed = await this.refreshTracks();
+        if (stale()) return;
+        const sidecar = listed.find((track) => added && track.type === "sub" && track.selected && track.external);
+        wanted = sidecar ?? this.carriedTrack(null);
+        picked = !!sidecar && !this.subtitleLang;
+      } else if (!wanted) {
+        wanted = this.subtitleTracks.find((track) => track.id === choice);
+        // Like a restored one, a saved track is a pick when no language is carried.
+        picked = !!wanted && !this.subtitleLang;
+      }
+    }
+    const target = subtitleTrackToRestore(wanted?.id ?? null, this.subtitleTracks);
     if (target === null) {
       notify("No subtitles in this file.", { tone: "warn", ms: 1800 });
       return;
     }
-    await this.setSubtitleTrack(target);
+    await this.setSubtitleTrack(target, picked);
   }
 
-  async setSubtitleTrack(id: number | "no") {
+  /** `picked` is false for a plain toggle, which keeps the picked language. */
+  async setSubtitleTrack(id: number | "no", picked = true) {
     const session = this.playbackSession;
     const revision = ++this.subtitleRevision;
     const track = this.subtitleTracks.find(t => t.id === id);
+    const previous = this.subtitleCarry();
+    // Every Off counts, or a toggle could bring back an older track than the last one on.
+    if (id === "no" && this.selectedSubtitle) this.subtitleRestore = this.selectedSubtitle.id;
+    // Set before the write, so a Next during it still carries this choice.
+    if (id === "no" || track) this.subtitleIntent = !!track;
+    if (track?.lang && picked) this.subtitleLang = track.lang;
     const ok = await this.writeProp("sid", id === "no" ? "no" : id, async () => {
-      await this.refreshTracks();
+      // Also after a Next, which carried the refused choice; a newer choice or
+      // a file opened directly has its own intent.
+      if (revision === this.subtitleRevision && this.subtitleIntent === !!track) {
+        this.subtitleIntent = previous.intent;
+        if (track?.lang && picked) this.subtitleLang = previous.lang;
+      }
+      await this.refreshTracks(session);
     });
     if (session !== this.playbackSession || revision !== this.subtitleRevision) return;
-    if (ok && (id === "no" || track)) await this.saveSubtitleChoice(track ?? null);
+    if (ok && (id === "no" || track)) await this.saveSubtitleChoice(track ?? null, picked);
     await new Promise((resolve) => setTimeout(resolve, 120));
     if (session !== this.playbackSession || revision !== this.subtitleRevision) return;
     await this.refreshTracks();
@@ -2474,6 +2592,7 @@ class Player {
    */
   private async resetTimingForNewFile() {
     const token = ++this.timingToken;
+    const session = this.playbackSession;
     try {
       // The page's own property write refuses `sub-speed`; the engine command
       // clears both values in one step, like the restore writes them.
@@ -2499,7 +2618,7 @@ class Player {
     for (let attempt = 0; attempt < 6; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 80));
       if (this.timingToken !== token) return;
-      await this.refreshTracks();
+      await this.refreshTracks(session);
       if (this.selectedSubtitle) {
         await this.restoreTimingForPair();
         return;
@@ -2532,11 +2651,12 @@ class Player {
   }
 
   async setAudioTrack(id: number) {
+    const session = this.playbackSession;
     await this.writeProp("aid", id, async () => {
-      await this.refreshTracks();
+      await this.refreshTracks(session);
     });
     await new Promise((resolve) => setTimeout(resolve, 120));
-    await this.refreshTracks();
+    await this.refreshTracks(session);
   }
 
   async setSubtitleDelay(seconds: number) {
@@ -2616,14 +2736,15 @@ class Player {
     }
     await new Promise((resolve) => setTimeout(resolve, 150));
     if (session !== this.playbackSession) return false;
-    await this.refreshTracks();
+    const subs = (await this.refreshTracks()).filter((track) => track.type === "sub");
     if (session !== this.playbackSession) return false;
-    const after = this.tracks.filter((track) => track.type === "sub").length;
-    if (after <= before) {
+    if (subs.length <= before) {
       notify("That file is not a subtitle.", { tone: "warn", ms: 3000 });
       return false;
     } else {
-      if (revision === this.subtitleRevision && this.selectedSubtitle) await this.saveSubtitleChoice(this.selectedSubtitle);
+      // Only an external track can be the added one; a file that loaded meanwhile lists its own.
+      const added = subs.find((track) => track.selected && track.external);
+      if (revision === this.subtitleRevision && added) await this.saveSubtitleChoice(added);
       if (session !== this.playbackSession || revision !== this.subtitleRevision) return true;
       notify(`Subtitle added: ${baseName(path)}`, { ms: 1800 });
       await this.restoreTimingForPair();

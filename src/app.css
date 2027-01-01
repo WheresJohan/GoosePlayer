@@ -890,15 +890,18 @@ input[type="color"] {
 }
 
 .popover.settings {
-  right: 22px;
-  bottom: 96px;
-  width: 430px;
+  inset: 0;
+  margin: auto;
+  width: min(740px, calc(100vw - 32px));
+  height: min(680px, calc(100vh - 32px));
+  max-height: none;
 }
 
+/* Fallback position; Popover.svelte follows the dock button when there is one. */
 .popover.subtitles {
-  right: 78px;
+  right: clamp(10px, calc(100vw - 340px), 78px);
   bottom: 96px;
-  width: 330px;
+  width: min(330px, calc(100vw - 20px));
 }
 
 .popover.volume {
@@ -1601,8 +1604,6 @@ kbd {
 }
 
 @media (max-width: 760px) {
-  .popover.settings,
-  .popover.subtitles,
   .popover.volume,
   .popover.chapters {
     left: 10px;

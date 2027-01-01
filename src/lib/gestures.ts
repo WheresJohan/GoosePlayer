@@ -15,9 +15,9 @@ export function wheelTarget({ pointerX, width, overTimeline, hasMedia }: WheelGe
 }
 
 /** Wheel up (negative delta) moves forward or louder. */
-export function wheelStep(deltaY: number): number {
+export function wheelStep(deltaY: number, inverted = false): number {
   if (deltaY === 0) return 0;
-  return deltaY < 0 ? 1 : -1;
+  return (deltaY < 0) !== inverted ? 1 : -1;
 }
 
 export type TapZone = "back" | "play" | "forward";

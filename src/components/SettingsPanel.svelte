@@ -215,12 +215,12 @@
   }
 
   const TABS = [
-    { id: "playback", label: "Playback" },
-    { id: "picture", label: "Picture" },
-    { id: "subtitles", label: "Audio & subtitles" },
-    { id: "interface", label: "Interface" },
-    { id: "online", label: "Online" },
-    { id: "about", label: "About" },
+    { id: "playback", icon: "play", label: "Playback" },
+    { id: "picture", icon: "camera", label: "Picture" },
+    { id: "subtitles", icon: "subtitles", label: "Audio & subtitles" },
+    { id: "interface", icon: "settings", label: "Interface" },
+    { id: "online", icon: "link", label: "Online" },
+    { id: "about", icon: "info", label: "About" },
   ];
   let activeTab = $state((TABS.find((tab) => tab.id === ui.settingsSection) ?? TABS[0]).id);
 
@@ -228,6 +228,8 @@
     if (event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return;
     const last = TABS.length - 1;
     const target = {
+      ArrowUp: index === 0 ? last : index - 1,
+      ArrowDown: index === last ? 0 : index + 1,
       ArrowLeft: index === 0 ? last : index - 1,
       ArrowRight: index === last ? 0 : index + 1,
       Home: 0,
@@ -242,7 +244,7 @@
   }
 </script>
 
-<div class="tabs" role="tablist" aria-label="Settings categories">
+<div class="tabs" role="tablist" aria-orientation="vertical" aria-label="Settings categories">
   {#each TABS as tab, index (tab.id)}
     <button
       class="tab"
@@ -253,7 +255,7 @@
       tabindex={activeTab === tab.id ? 0 : -1}
       onclick={() => (activeTab = tab.id)}
       onkeydown={(event) => onTabKey(event, index)}
-    >{tab.label}</button>
+    ><Icon name={tab.icon} size={16} />{tab.label}</button>
   {/each}
 </div>
 
@@ -321,6 +323,13 @@
   <div class="row">
     <span class="row-label">Play the next file automatically</span>
     <Switch checked={settings.autoplayNext} label="Autoplay the next file" onchange={(value) => player.setAutoplayNext(value)} />
+  </div>
+  <div class="row">
+    <span class="row-label">
+      Invert timeline wheel
+      <span class="direction">{settings.invertTimelineWheel ? "Up seeks backward, down seeks forward" : "Up seeks forward, down seeks backward"}</span>
+    </span>
+    <Switch checked={settings.invertTimelineWheel} label="Invert timeline wheel" onchange={(value) => player.patchSettings({ invertTimelineWheel: value })} />
   </div>
   <div class="row">
     <span class="row-label">Skip the intro chapter</span>
@@ -930,46 +939,81 @@
 <style>
   /* The tabs stay in view and only the open panel scrolls. The fixed height
      keeps the tabs in place when a short panel follows a long one. */
-  :global(.popover.settings) {
-    height: calc(100vh - 150px);
+  :global(.popover.settings > header h2) {
+    font-size: 19px;
   }
   :global(.popover.settings > .popover-body) {
     flex: 1;
     min-height: 0;
     display: flex;
-    flex-direction: column;
     padding: 0;
     overflow: hidden;
   }
   .tabs {
     display: flex;
-    flex-wrap: wrap;
-    flex: none;
-    padding: 0 10px;
-    border-bottom: 1px solid var(--line);
+    flex-direction: column;
+    flex: 0 0 182px;
+    gap: 4px;
+    padding: 14px 10px;
+    border-right: 1px solid var(--line);
+    overflow-y: auto;
   }
   .tab {
-    flex: 1 0 auto;
-    padding: 9px 7px 7px;
-    border: 0;
-    border-bottom: 2px solid transparent;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 12px 10px;
+    border: 1px solid transparent;
+    border-radius: 10px;
     background: transparent;
     color: var(--muted);
-    font-size: 12px;
+    font-size: 13px;
     white-space: nowrap;
   }
   .tab:hover {
+    background: var(--panel-2);
     color: var(--text);
   }
   .tab[aria-selected="true"] {
-    border-bottom-color: var(--accent);
+    background: var(--accent-soft);
+    border-color: var(--accent);
     color: var(--text);
     font-weight: 600;
   }
   .tab:focus-visible {
     outline-offset: -2px;
   }
+  .direction {
+    display: block;
+    margin-top: 3px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .tab-panel :global(.section) {
+    margin: 0 0 14px;
+    padding: 16px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: var(--panel);
+  }
+  .tab-panel :global(.section h3) {
+    color: var(--text);
+    text-transform: none;
+    letter-spacing: normal;
+    font-size: 16px;
+    margin-bottom: 14px;
+  }
+  .tab-panel :global(.row) { min-height: 36px; }
+  @media (max-width: 710px), (max-height: 440px) {
+    .tabs { flex-basis: 158px; padding: 6px; gap: 2px; }
+    .tab { padding: 8px 6px; gap: 5px; }
+    .tab-panel.popover-body { padding: 8px; }
+    .tab-panel :global(.section) { padding: 10px; }
+    :global(.popover.settings > header) { padding: 6px 14px; }
+  }
   .tab-panel {
+    background: var(--panel-2);
+    min-width: 0;
     flex: 1;
     min-height: 0;
   }
@@ -981,7 +1025,7 @@
     margin: 6px 0 2px;
     font-size: 12px;
     line-height: 1.4;
-    opacity: 0.72;
+    color: var(--muted);
   }
   .row-control.column {
     display: flex;

@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { rememberSubtitle, subtitleChoice, subtitleKey } from "./subtitleMemory";
+import { rememberSubtitle, savedSubtitleLang, subtitleChoice, subtitleKey } from "./subtitleMemory";
 import { fileExtension } from "./types";
 
 const a = subtitleKey("D:/a.mkv", "one");
@@ -50,4 +50,16 @@ it("never selects or reopens a sidecar from another disk or an unverifiable reco
   expect(await subtitleChoice(a, [], sameDisk)).toBeNull();
   localStorage.setItem(a, JSON.stringify({ id: 2, external: true, path: sub.externalPath }));
   expect(await subtitleChoice(a, [sub], sameDisk)).toBeNull();
+});
+
+it("tells the stored language, and nothing for Off, an untagged track or a broken record", () => {
+  expect(savedSubtitleLang(a)).toBeNull();
+  rememberSubtitle(a, sub, "two");
+  expect(savedSubtitleLang(a)).toBe("spa");
+  rememberSubtitle(a, { ...track, lang: "" });
+  expect(savedSubtitleLang(a)).toBeNull();
+  rememberSubtitle(a, null);
+  expect(savedSubtitleLang(a)).toBeNull();
+  localStorage.setItem(a, "{");
+  expect(savedSubtitleLang(a)).toBeNull();
 });

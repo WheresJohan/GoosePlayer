@@ -29,6 +29,15 @@ export function rememberSubtitle(key: string, track: Track | null, disk: string 
   }
 }
 
+/** The stored language, for a sidecar that mpv has not listed yet. */
+export function savedSubtitleLang(key: string): string | null {
+  try {
+    return JSON.parse(localStorage.getItem(key) ?? "null")?.lang || null;
+  } catch {
+    return null;
+  }
+}
+
 export async function subtitleChoice(
   key: string,
   tracks: Track[],

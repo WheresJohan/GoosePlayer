@@ -60,6 +60,7 @@ export interface Settings {
   speed: number;
   resumeEnabled: boolean;
   autoplayNext: boolean;
+  invertTimelineWheel: boolean;
   progressLine: boolean;
   alwaysOnTop: AlwaysOnTop;
   borderless: boolean;
@@ -223,6 +224,7 @@ export const DEFAULT_SETTINGS: Settings = {
   speed: 1,
   resumeEnabled: true,
   autoplayNext: true,
+  invertTimelineWheel: false,
   progressLine: true,
   alwaysOnTop: "off",
   borderless: true,

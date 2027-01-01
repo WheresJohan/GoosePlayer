@@ -1,98 +1,147 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="src/lib/assets/gooseplayer-logo-black.png">
-    <img src="src/lib/assets/gooseplayer-logo-white.png" alt="GoosePlayer goose logo" width="240">
-  </picture>
+  <img src="screenshots/banner.png" alt="GoosePlayer goose logo and name" width="100%">
 </p>
 
-# GoosePlayer
+GoosePlayer is a media player for Windows. It plays your local video and audio with the `libmpv` engine, keeps the controls in a compact floating dock, and adds a play queue, a video library, subtitle tools and a built-in YouTube view.
 
-GoosePlayer is a Windows desktop media player for local video and audio, with a compact interface built around a playback dock. It combines the `libmpv` playback engine with a native YouTube view and tools for managing a personal video collection.
-
-> **GoosePlayer 0.8.3** adds queue previews and remembers subtitle choices. See the [release notes](RELEASE_NOTES_0.8.3.md).
+**[Download the latest release](https://github.com/WheresJohan/GoosePlayer/releases)** · [What's new in 0.8.4](RELEASE_NOTES_0.8.4.md) · [MIT License](LICENSE)
 
 ## Screenshots
 
-The screenshots show GoosePlayer 0.8.0 on Windows 11. The film in the second one is a generated test clip.
+![GoosePlayer start screen with two videos under Continue watching](screenshots/start-screen.png)
 
-![GoosePlayer start screen](screenshots/start-screen.png)
+![GoosePlayer playing a video with subtitles and the floating playback dock](screenshots/playback.png)
 
-![GoosePlayer playing local media](screenshots/playback.png)
+| Play queue with previews | Video library with posters |
+| --- | --- |
+| ![Play queue with six videos and their previews](screenshots/play-queue.png) | ![Video library with posters, grouped by folder](screenshots/library.png) |
+| **Subtitles** | **Quick settings** |
+| ![Subtitle menu with track choice and delay controls](screenshots/subtitles.png) | ![Quick settings drawer with speed, tracks and picture options](screenshots/quick-settings.png) |
+| **Folder browser** | |
+| ![Folder browser showing a folder of videos](screenshots/folder-browser.png) | |
+
+The screenshots come from a newer development build (0.8.5). In the released 0.8.4, the library layout is different. Apart from the start screen, they use made-up sample videos.
+
+## Install
+
+1. Open the [GitHub Releases page](https://github.com/WheresJohan/GoosePlayer/releases).
+2. Download the Windows x64 installer, for example `GoosePlayer_0.8.4_x64-setup.exe`.
+3. Run it. If the Microsoft WebView2 Runtime is missing, the setup downloads it from Microsoft.
+
+> **The installer is unsigned** (it has no Windows Authenticode signature). Windows may show an unknown publisher or a SmartScreen warning. Download and install at your own risk.
+
+GoosePlayer is for 64-bit Windows. Version 0.8.0 was tested on 64-bit Windows 11; other versions of Windows are untested. On the "N" editions of Windows, MP4 clip export needs Microsoft's Media Feature Pack.
+
+## Update
+
+Open **Settings > About > Check for updates**, or turn on **Check for updates at start**. You can also download the newer installer and run it yourself.
+
+The in-app updater installs an update only when its Tauri updater signature matches the public key built into the app and is bound to the exact version that the update feed announces. An update with a missing, wrong or unbound signature is refused.
 
 ## Features
 
-- Play local video and audio using the bundled LGPL `libmpv` engine.
-- Use a floating playback dock, keyboard shortcuts, a command palette, and quick settings.
-- Open links in the embedded YouTube view or resolve supported media links for playback.
-- Browse folders and network sources, including DLNA, and organize videos in a library with TMDB metadata matching.
-- Preview and reorder videos in the play queue, browse recent history, and resume playback.
-- Choose a subtitle track or turn subtitles off for each local video. Adjust timing and appearance, search for subtitles, and use picture-subtitle OCR tools.
-- Capture screenshots and export clips from local media.
-- Use optional picture upscaling and sharpening presets.
+**Playback**
+- Local video and audio, opened from a file dialog, a folder or by dragging onto the window.
+- Resume where you left off, recently played videos and a searchable play history.
+- Speed from 0.25x to 4x, A–B loop, repeat, frame stepping, chapters and optional intro, recap and credits skipping.
+- Mini player, always on top, sleep timer and night mode.
 
-These features are present in the current source tree; individual online services may require their own network access, account, or API credentials. YouTube sign-in is handled by the embedded YouTube site.
+**Queue and library**
+- Play queue with previews of local videos, drag-and-drop reordering and M3U playlist save and load.
+- Folder browser for local disks, network shares and DLNA media servers.
+- Video library for your folders. Titles, years and posters come from TMDB and need your own TMDB API Read Access Token.
 
-## System requirements
+**Subtitles**
+- Choose a track or turn subtitles off; GoosePlayer remembers the choice for each local video.
+- Adjust delay and appearance, set preferred audio and subtitle languages, and fix timing by matching the subtitle to the sound (done on your PC).
+- Search and download from OpenSubtitles with your own API key.
+- Convert picture subtitles to text, or copy text from a paused picture, using Windows' offline text recognition.
 
-- Windows (the application uses Windows APIs and WebView2).
-- Node.js 22.22.2 or later in the 22.x series, 24.15.0 or later in the 24.x series, or 26.0.0 or newer, to build from source.
-- A Rust toolchain with the MSVC target, for the desktop build.
-- The WebView2 Runtime for the embedded web view. It is commonly installed with Windows; if it is missing, the setup downloads it from Microsoft. To run a build from source, install Microsoft's Evergreen WebView2 Runtime yourself.
+**Picture and capture**
+- Brightness, contrast and other picture controls, ambient glow, and optional upscaling and sharpening presets (Sharpen, FSR, Anime4K).
+- Save or copy screenshots.
+- Export clips from local media in the original format or as MP4, WebM or GIF.
 
-GoosePlayer 0.8.0 was tested on 64-bit Windows 11. Other versions of Windows are untested. On the "N" editions of Windows, MP4 clip export needs Microsoft's Media Feature Pack.
+**Online**
+- Open media links and playlists.
+- Browse YouTube in an embedded view of youtube.com. Sign-in is handled by the site itself.
+- An optional link helper (`yt-dlp` with Deno), downloaded only when you ask for it in Settings, resolves supported links for playback.
+- A bookmarklet and an optional `gooseplayer://` link type send pages from your browser to GoosePlayer.
 
-## Current availability
+Online features depend on the service and your network.
 
-Find the Windows x64 installer for each published version on the [GitHub Releases page](https://github.com/WheresJohan/GoosePlayer/releases).
+## Keyboard shortcuts
 
-**Windows installer notice:** This installer is unsigned (it has no Windows Authenticode signature). Windows may show an unknown publisher or a SmartScreen warning. Download and install at your own risk.
+These are the defaults. Press `?` for the full list in the app, where you can also change them.
 
-Automatic updates are verified. The player installs an update only when its Tauri updater signature matches the public key built into the app and the signature is bound to the exact version that the update feed announces. An update with a missing, wrong or unbound signature is refused. Use **Settings > About > Check for updates**, or turn on **Check for updates at start**.
+| Keys | Action |
+| --- | --- |
+| `Space` or `K` | Play / pause |
+| `Left` / `Right` | Back / forward 5 seconds |
+| `J` / `L` | Back / forward 10 seconds |
+| `Up` / `Down` | Volume up / down |
+| `M` | Mute |
+| `[` / `]` | Slower / faster |
+| `H` (hold) | 2x speed |
+| `,` / `.` | Previous / next frame |
+| `0` to `9` | Jump to 0% to 90% |
+| `P` / `N` | Previous / next file |
+| `F` | Fullscreen |
+| `C` | Subtitles on / off |
+| `Shift+S` | Find subtitles |
+| `Z` / `Shift+Z` | Subtitles earlier / later |
+| `A`, `B`, `Shift+B` | Set loop start, set loop end, clear loop |
+| `I` | Media info and live stats |
+| `Q` | Quick settings |
+| `Ctrl+K` | Command palette |
+| `Ctrl+O` / `Ctrl+U` | Open a file / open a link |
+| `Ctrl+G` | Go to time |
+| `Ctrl+H` | Play history |
+| `Ctrl+Shift+Q` | Play queue |
+| `Ctrl+Shift+M` | Mini player |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save / copy screenshot |
+| `Shift+E` | Export clip |
+| `Ctrl+Y` | YouTube |
+| `Ctrl+Q` | Settings |
 
-## Build and development
+## Build from source
 
-From a fresh clone, install the packages, then start the Tauri development app:
+You need:
+
+- Windows with the Microsoft [Evergreen WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/).
+- Node.js 22.22.2 or later in the 22.x series, 24.15.0 or later in the 24.x series, or 26.0.0 or newer.
+- A Rust toolchain with the MSVC target.
+
+From a fresh clone, install the packages and start the development app:
 
 ```powershell
 npm ci
 npm run tauri dev
 ```
 
-The engine files `libmpv-2.dll` and `libmpv-wrapper.dll` are checked in under `src-tauri/lib`, so nothing has to be downloaded or copied. `libmpv-wrapper.dll` needs the Microsoft Visual C++ runtime, so `vcruntime140.dll` is checked in there too and the installer puts it next to `gooseplayer.exe`.
-
-To build the app:
+To build the app, or the app and its installer:
 
 ```powershell
 npm run tauri build -- --no-bundle
-```
-
-To build the installer as well:
-
-```powershell
 npm run tauri build -- --bundles nsis --no-sign
 ```
 
-The repository's Cargo configuration sends build output to `src-tauri/target-p6`. Without `--no-sign`, the installer build ends with an error, because update signatures need the project's private key. Building locally does not make the result a signed public release.
+Build output goes to `src-tauri/target-p6`. Without `--no-sign` the installer build ends with an error, because update signatures need the project's private key. A local build is not a signed public release.
 
-`npm run check` checks the types, and `npm test` runs the interface tests. For the Rust tests, run `npm run build` once, then `cargo test` in `src-tauri`.
+The engine files `libmpv-2.dll` and `libmpv-wrapper.dll`, and the `vcruntime140.dll` they need, are checked in under `src-tauri/lib`, so there is nothing extra to download.
 
-## Using GoosePlayer
-
-1. Start the app, then choose **Open a file** or **Browse folders**, or drag a media file onto its window.
-2. Use the dock to play or pause, seek, adjust volume, and open playback tools. Keyboard shortcuts and the command palette are available from the start screen.
-3. Use **Library** to browse a video collection, **Open a link** for a supported media address, or **YouTube** to open YouTube in the embedded view.
-4. Configure playback, subtitles, folders, services, and controls in **Settings**.
-
-Online playback, metadata lookup, subtitle search, and network browsing depend on the relevant service and its availability. Some integrations require credentials configured in Settings.
+Checks: `npm run check` for types and `npm test` for the interface tests. For the Rust tests, run `npm run build` once, then `cargo test` in `src-tauri`.
 
 ## Data and privacy
 
-The source stores player settings, history/resume information, and logs under `%LOCALAPPDATA%\GoosePlayer`; screenshot captures default to `%USERPROFILE%\Pictures\GoosePlayer`. Service features such as YouTube, TMDB, OpenSubtitles, and DLNA communicate with those services or devices when used. See [Third-party notices](THIRD_PARTY_NOTICES.md) for bundled components and attribution.
+Settings, history, resume positions and logs are stored under `%LOCALAPPDATA%\GoosePlayer`. Screenshots go to `%USERPROFILE%\Pictures\GoosePlayer` by default. API keys and tokens are kept in Windows' Credential Manager. The uninstaller can also delete the app data and saved keys.
 
-GoosePlayer's own code contains no telemetry and sends no usage data. It goes online only for the services above, to check GitHub for updates, to download the link helper when you ask for it, and for links and network folders that you open. The interface runs in Microsoft's WebView2 Runtime, which has its own privacy terms. If that runtime is missing, the setup downloads it from Microsoft.
+GoosePlayer's own code contains no telemetry and sends no usage data. It goes online only for the services you use (such as YouTube, TMDB, OpenSubtitles and DLNA devices), to check GitHub for updates, to download the link helper when you ask for it, and for links and network folders that you open. The interface runs in Microsoft's WebView2 Runtime, which has its own privacy terms.
 
-## Acknowledgements and licensing
+## License and notices
 
-GoosePlayer uses Tauri, Svelte, and `libmpv`. The bundled engine is two unchanged files: `libmpv-2.dll`, which is mpv (LGPL 2.1 or later) with FFmpeg (LGPL 3 or later) inside, and `libmpv-wrapper.dll` (LGPL 2.1). Their exact origin, their source code and all other licenses are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the [licenses](licenses) folder.
+GoosePlayer is licensed under the MIT License; see [LICENSE](LICENSE).
 
-GoosePlayer is licensed under the MIT License; see [LICENSE](LICENSE). TMDB is a third-party service; GoosePlayer is not endorsed or certified by TMDB.
+It uses Tauri, Svelte and `libmpv`. The bundled engine is two unchanged files: `libmpv-2.dll`, which is mpv (LGPL 2.1 or later) with FFmpeg (LGPL 3 or later) inside, and `libmpv-wrapper.dll` (LGPL 2.1). Their exact origin, their source code and all other licenses are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and the [licenses](licenses) folder.
+
+This program uses TMDB and the TMDB APIs but is not endorsed, certified, or otherwise approved by TMDB.
